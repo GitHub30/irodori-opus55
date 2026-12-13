@@ -45,11 +45,15 @@ export async function storedModels(): Promise<Map<string, StoredModel>> {
   return found;
 }
 
+/** Deletes a model; throws a NoModificationAllowedError while another tab or window downloads or holds it. */
 export async function removeModel(file: string): Promise<void> {
   const d = await dir();
   if (!d) return;
+  // The file first: where it cannot go, the marker that says it is whole stays, rather than its being checked again.
+  await d.removeEntry(file).catch((e: unknown) => {
+    if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e;
+  });
   await d.removeEntry(file + VERIFIED).catch(() => undefined);
-  await d.removeEntry(file);
 }
 
 export async function estimate(): Promise<{ usage: number; quota: number } | null> {

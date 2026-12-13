@@ -91,5 +91,8 @@ export interface WorkerError {
 }
 
 /** The folder of the origin private file system that holds the models, and a verified model's marker suffix. */
+/** A message that says memory ran short: the module's abort ("Cannot enlarge memory"), or an allocation that failed. */
+export const SHORT_OF_MEMORY = /allocation|Cannot enlarge|out of memory/i;
+
 export const MODEL_DIR = 'models';
 export const VERIFIED = '.ok';

@@ -65,6 +65,14 @@ for (const page of pages) {
       continue;
     }
     for (const [, url] of JSON.stringify(data).matchAll(/"(https?:\/\/[^"]+)"/g)) if (url.startsWith(SITE)) checkUrl(url.split('#')[0], from, `${page} structured data`);
+    // A step's address is its place in this page.
+    for (const node of data['@graph'] ?? [data]) {
+      if (node['@type'] !== 'HowTo') continue;
+      for (const step of node.step ?? []) {
+        const [address, anchor] = String(step.url ?? '').split('#');
+        if (address !== from || !anchor || !ids.has(anchor)) problem(page, `the HowTo step ${step.url} has no target in this page`);
+      }
+    }
   }
 }
 

@@ -3,7 +3,7 @@
 // FileReaderSync on a File the reader opened), which only a worker can do. A synthesis blocks this worker; the page
 // stops one through a shared flag, which the runtime reads at every step and window.
 
-import { MODEL_DIR, VERIFIED, type FromWorker, type ModelInfo, type ModelSource, type SynthesisResult, type ToWorker, type VoiceInput } from './protocol';
+import { MODEL_DIR, SHORT_OF_MEMORY, VERIFIED, type FromWorker, type ModelInfo, type ModelSource, type SynthesisResult, type ToWorker, type VoiceInput } from './protocol';
 
 declare const __WASM_DIR__: string;
 
@@ -64,15 +64,38 @@ const aborts = new Map<number, AbortController>();
 
 const post = (message: FromWorker, transfer: Transferable[] = []) => self.postMessage(message, transfer);
 
-async function load(threads: number): Promise<Irodori> {
-  if (runtime) return runtime;
-  multithreaded = self.crossOriginIsolated && typeof SharedArrayBuffer === 'function' && threads > 1;
-  const variant = multithreaded ? 'mt' : 'st';
+async function make(variant: 'mt' | 'st', pool: number): Promise<Irodori> {
   const url = new URL(`${import.meta.env.BASE_URL}${__WASM_DIR__}irodori-${variant}.js`, self.location.href).href;
   const { default: create } = (await import(/* @vite-ignore */ url)) as { default: (options: object) => Promise<Irodori> };
   // The threads are made before the module runs: a blocked worker cannot start a new one.
-  runtime = await create({ irodoriPool: multithreaded ? threads - 1 : 0 });
-  runtimeThreads = multithreaded ? threads : 1;
+  return create({ irodoriPool: pool });
+}
+
+async function load(threads: number): Promise<Irodori> {
+  if (runtime) return runtime;
+  if (self.crossOriginIsolated && typeof SharedArrayBuffer === 'function' && threads > 1) {
+    // The threaded module needs its shared memory and its threads; where it cannot have them, or its threads never
+    // start (their workers' errors left the module's promise unsettled), it runs on one thread.
+    let timer = 0;
+    try {
+      runtime = await Promise.race([
+        make('mt', threads - 1),
+        new Promise<never>((_, reject) => {
+          timer = self.setTimeout(() => reject(new Error('the threads did not start')), 30000);
+        }),
+      ]);
+      multithreaded = true;
+      runtimeThreads = threads;
+      return runtime;
+    } catch (e) {
+      console.warn('irodori: one thread, as the threaded runtime did not start:', e);
+    } finally {
+      self.clearTimeout(timer);
+    }
+  }
+  runtime = await make('st', 0);
+  multithreaded = false;
+  runtimeThreads = 1;
   return runtime;
 }
 
@@ -105,23 +128,44 @@ async function modelDir(): Promise<FileSystemDirectoryHandle> {
 
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+const isGguf = (b: Uint8Array) => b.length >= 4 && b[0] === 0x47 && b[1] === 0x47 && b[2] === 0x55 && b[3] === 0x46;
+const locked = (e: unknown) => e instanceof DOMException && e.name === 'NoModificationAllowedError';
+
 /** Downloads `url` into the model folder, resuming a partial file, and checks its SHA-256 as the bytes arrive. */
 async function download(msg: Extract<ToWorker, { type: 'download' }>): Promise<{ sha256: string }> {
-  const controller = new AbortController();
+  // Made when the message came, so that an abort while it waited behind another task reaches it.
+  const controller = aborts.get(msg.id) ?? new AbortController();
   aborts.set(msg.id, controller);
+  try {
+    if (controller.signal.aborted) throw new Failure('aborted', 'the download was stopped');
+    return await fetchModel(msg, controller);
+  } finally {
+    // A response whose body was left unread, after an error, is let go.
+    controller.abort();
+    aborts.delete(msg.id);
+  }
+}
+
+async function fetchModel(msg: Extract<ToWorker, { type: 'download' }>, controller: AbortController): Promise<{ sha256: string }> {
   const m = await load(msg.threads);
   const dir = await modelDir();
-  await dir.removeEntry(msg.name + VERIFIED).catch(() => undefined);
-  const scratchSize = 4 << 20;
-  const scratch = alloc(m, scratchSize);
   let handle: FileSystemSyncAccessHandle;
   try {
     handle = await (await dir.getFileHandle(msg.name, { create: true })).createSyncAccessHandle();
   } catch (e) {
-    m._irodori_free(scratch);
-    aborts.delete(msg.id);
+    // An access handle is exclusive: another tab or window is downloading the model.
+    if (locked(e)) throw new Failure('locked', 'another tab or window is using the model');
     throw e;
   }
+  const scratchSize = 4 << 20;
+  let scratch = 0;
+  try {
+    scratch = alloc(m, scratchSize);
+  } catch (e) {
+    handle.close();
+    throw e;
+  }
+  await dir.removeEntry(msg.name + VERIFIED).catch(() => undefined);
   let last = 0;
   const progress = (phase: 'download' | 'hash', done: number, force = false) => {
     const now = performance.now();
@@ -138,9 +182,13 @@ async function download(msg: Extract<ToWorker, { type: 'download' }>): Promise<{
   };
   try {
     let at = handle.getSize();
-    if (at > msg.size) {
-      handle.truncate(0);
-      at = 0;
+    if (at > 0) {
+      // A partial download that is not the start of a GGUF file (once a server's error page) starts over.
+      const magic = new Uint8Array(4);
+      if (at > msg.size || at < 4 || handle.read(magic, { at: 0 }) !== 4 || !isGguf(magic)) {
+        handle.truncate(0);
+        at = 0;
+      }
     }
     m._irodori_sha256_begin();
     // The part an earlier visit downloaded, hashed again.
@@ -161,27 +209,48 @@ async function download(msg: Extract<ToWorker, { type: 'download' }>): Promise<{
         cache: 'no-store',
         credentials: 'omit',
       });
-      if (response.status === 200 && at > 0) {
-        // The server sent the whole file again.
-        handle.truncate(0);
-        at = 0;
-        m._irodori_sha256_begin();
+      // A 200 to a resume is the whole file again. It replaces the partial download only if it is as long as the model
+      // and starts as a GGUF file does: a page of HTML once took the partial download's place.
+      const restart = response.status === 200 && at > 0;
+      if (restart) {
+        if (Number(response.headers.get('Content-Length') ?? NaN) !== msg.size) throw new Failure('network', 'the server did not resume the download');
       } else if (response.status === 206) {
-        const range = /^bytes (\d+)-/.exec(response.headers.get('Content-Range') ?? '');
-        if (!range || Number(range[1]) !== at) throw new Failure('network', 'the server sent another part of the file');
+        const range = /^bytes (\d+)-\d+\/(\d+|\*)$/.exec((response.headers.get('Content-Range') ?? '').trim());
+        if (!range || Number(range[1]) !== at || (range[2] !== '*' && Number(range[2]) !== msg.size)) {
+          throw new Failure('network', 'the server sent another part of the file');
+        }
       } else if (response.status !== 200) {
         throw new Failure('network', `the server answered ${response.status} ${response.statusText}`.trim());
       }
       if (!response.body) throw new Failure('network', 'the response has no body');
       const reader = response.body.getReader();
+      // The file's first bytes, held until there are four to check.
+      let head: Uint8Array | null = restart || at === 0 ? new Uint8Array(0) : null;
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (at + value.length > msg.size) throw new Failure('network', 'the file is larger than expected');
-          if (handle.write(value, { at }) !== value.length) throw new Failure('storage', 'the browser has no room left for the model');
-          hash(value);
-          at += value.length;
+          let bytes = value;
+          if (head) {
+            bytes = new Uint8Array(head.length + value.length);
+            bytes.set(head);
+            bytes.set(value, head.length);
+            if (bytes.length < 4) {
+              head = bytes;
+              continue;
+            }
+            if (!isGguf(bytes)) throw new Failure('network', 'the server did not send the model file');
+            head = null;
+            if (restart) {
+              handle.truncate(0);
+              at = 0;
+              m._irodori_sha256_begin();
+            }
+          }
+          if (at + bytes.length > msg.size) throw new Failure('network', 'the file is larger than expected');
+          if (handle.write(bytes, { at }) !== bytes.length) throw new Failure('storage', 'the browser has no room left for the model');
+          hash(bytes);
+          at += bytes.length;
           progress('download', at);
         }
       } finally {
@@ -214,22 +283,29 @@ async function download(msg: Extract<ToWorker, { type: 'download' }>): Promise<{
   } finally {
     m._irodori_free(scratch);
     handle.close();
-    aborts.delete(msg.id);
   }
 }
 
+function readFile(f: File): HostFile {
+  const reader = new FileReaderSync();
+  return {
+    size: f.size,
+    read: (offset, length) => new Uint8Array(reader.readAsArrayBuffer(f.slice(offset, offset + length))),
+    close() {},
+  };
+}
+
 async function hostFile(source: ModelSource): Promise<HostFile> {
-  if (source.kind === 'file') {
-    const f = source.file;
-    const reader = new FileReaderSync();
-    return {
-      size: f.size,
-      read: (offset, length) => new Uint8Array(reader.readAsArrayBuffer(f.slice(offset, offset + length))),
-      close() {},
-    };
+  if (source.kind === 'file') return readFile(source.file);
+  const entry = await (await modelDir()).getFileHandle(source.name);
+  let handle: FileSystemSyncAccessHandle;
+  try {
+    handle = await entry.createSyncAccessHandle();
+  } catch (e) {
+    // Another tab or window has the model open, and an access handle is exclusive: this one reads it as a File.
+    if (locked(e)) return readFile(await entry.getFile());
+    throw e;
   }
-  const dir = await modelDir();
-  const handle = await (await dir.getFileHandle(source.name)).createSyncAccessHandle();
   return {
     size: handle.getSize(),
     read(offset, length) {
@@ -353,12 +429,14 @@ async function handle(msg: ToWorker): Promise<void> {
       post({ type: 'error', id: msg.id, error: { code: e.code, message: e.message, option: e.option } });
       return;
     }
-    // A trap, or the module's abort(): nothing it holds can be trusted now.
+    // A trap, or the module's abort(): nothing it holds can be trusted now, and the page needs a new worker. It is a
+    // crash whatever it says, "memory access out of bounds" among them; the page tells memory running short by the
+    // message. Short of memory outside the module, it goes on.
     const wasm = e instanceof WebAssembly.RuntimeError || (e instanceof Error && /^Aborted\(/.test(e.message));
     if (wasm) broken = true;
     const message = e instanceof Error ? e.message : String(e);
-    const memory = /memory|allocation|Cannot enlarge/i.test(message);
-    post({ type: 'error', id: msg.id, error: { code: memory ? 'memory' : wasm ? 'crashed' : 'internal', message } });
+    const code = wasm ? 'crashed' : SHORT_OF_MEMORY.test(message) ? 'memory' : 'internal';
+    post({ type: 'error', id: msg.id, error: { code, message } });
   }
 }
 
@@ -370,5 +448,7 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
     aborts.get(msg.id)?.abort();
     return;
   }
-  queue = queue.then(() => handle(msg));
+  if (msg.type === 'download') aborts.set(msg.id, new AbortController());
+  // handle() answers every message; should posting its answer throw, the tasks after it still run.
+  queue = queue.then(() => handle(msg)).catch((e: unknown) => console.error(e));
 };

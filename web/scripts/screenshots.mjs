@@ -49,7 +49,16 @@ try {
         document.getElementById('theme-button').dataset.mode = theme;
         document.querySelector('.hero').style.display = 'none';
         document.getElementById('toasts').style.display = 'none';
-        window.scrollTo(0, 0);
+        // At once: the page scrolls smoothly otherwise, and the measures below would be taken on the way.
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        // Without the introduction, the sticky output card would sit lower than the column beside it.
+        const layout = document.querySelector('.layout');
+        const card = document.getElementById('output-card');
+        layout.style.marginTop = '';
+        if (getComputedStyle(card).position === 'sticky') {
+          const gap = card.getBoundingClientRect().top - document.getElementById('model-card').getBoundingClientRect().top;
+          if (gap > 0) layout.style.marginTop = `${parseFloat(getComputedStyle(layout).marginTop) + gap}px`;
+        }
       }, theme);
       await page.waitForTimeout(300);
       await page.screenshot({ path: path.join(out, `${name}-${l.code}.jpg`), type: 'jpeg', quality: 85 });

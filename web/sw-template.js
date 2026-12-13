@@ -2,15 +2,17 @@
 //
 // - It adds Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy to what it serves, which makes the pages
 //   cross-origin isolated, as WebAssembly threads need, on a host that cannot send headers (GitHub Pages).
-// - Pages come from the network first and from the cache offline; the app's files from the cache first. The runtime
-//   (wasm/<hash>/) is cached when first fetched. The models are not its business: the app keeps them itself.
+// - Pages come from the network first and from the cache offline; the app's files, the runtime (wasm/<hash>/) with
+//   them, from the cache first: all of them are cached when it installs, so the app works offline from then on. The
+//   models are not its business: the app keeps them itself.
+// - The version before it stays cached, so that a tab still running that version can load the files it has yet to
+//   (another language, the speech worker) until it reloads; the server has only the new ones.
 
 const VERSION = '__VERSION__';
 const BASE = '__BASE__';
-const WASM = '__WASM_DIR__';
 const PRECACHE = __PRECACHE__;
-const CACHE = `irodori-app-${VERSION}`;
-const RUNTIME = 'irodori-runtime';
+const PREFIX = 'irodori-app-';
+const CACHE = PREFIX + VERSION;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -24,13 +26,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
-      for (const key of await caches.keys()) {
-        if (key.startsWith('irodori-app-') && key !== CACHE) await caches.delete(key);
-      }
-      const runtime = await caches.open(RUNTIME);
-      for (const request of await runtime.keys()) {
-        if (!new URL(request.url).pathname.startsWith(BASE + WASM)) await runtime.delete(request);
-      }
+      // Cache names come in the order they were made: all but this version and the one before it go.
+      const versions = (await caches.keys()).filter((key) => key.startsWith(PREFIX) && key !== CACHE);
+      for (const key of versions.slice(0, -1)) await caches.delete(key);
+      // Earlier versions kept the runtime apart.
+      await caches.delete('irodori-runtime');
       if (self.registration.navigationPreload) await self.registration.navigationPreload.enable();
       await self.clients.claim();
     })(),
@@ -74,9 +74,10 @@ async function page(event) {
   }
 }
 
-async function cacheFirst(request, name) {
-  const cache = await caches.open(name);
-  const cached = await cache.match(request);
+/** This version's copy, else the version before's (a file of its own that an older tab asks for), else the network. */
+async function cacheFirst(request) {
+  const cache = await caches.open(CACHE);
+  const cached = (await cache.match(request)) || (await caches.match(request));
   if (cached) return isolated(cached);
   const response = await fetch(request);
   if (response.ok && response.type === 'basic' && !request.url.endsWith('.map')) await cache.put(request, response.clone());
@@ -89,6 +90,5 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin || !url.pathname.startsWith(BASE)) return;
   if (request.mode === 'navigate') event.respondWith(page(event));
-  else if (url.pathname.startsWith(BASE + 'wasm/')) event.respondWith(cacheFirst(request, RUNTIME));
-  else if (!request.headers.has('range')) event.respondWith(cacheFirst(request, CACHE));
+  else if (!request.headers.has('range')) event.respondWith(cacheFirst(request));
 });

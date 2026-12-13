@@ -58,11 +58,14 @@ function headScript(isRoot) {
   const fullscreen =
     'try{if(!document.fullscreenEnabled||matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches)d.classList.add("no-fullscreen")}catch(e){}';
   const codes = JSON.stringify(LANGS.map((l) => l.code));
-  // Only the root page moves: a reader who opened a language's own address chose it.
+  // Only the root page moves: a reader who opened a language's own address chose it. Crawlers and other automation
+  // stay, so that the x-default page is indexed as itself rather than as the language their locale names.
+  const bots = '/bot|crawl|spider|slurp|yeti|baidu|yandex|bytespider|petal|headless|lighthouse/i';
   const lang = isRoot
-    ? `try{var L=${codes},p=localStorage.getItem("irodori.lang"),n,i,c;if(L.indexOf(p)<0){p=null;n=navigator.languages||[navigator.language];` +
+    ? `try{if(!navigator.webdriver&&!${bots}.test(navigator.userAgent)){` +
+      `var L=${codes},p=localStorage.getItem("irodori.lang"),n,i,c;if(L.indexOf(p)<0){p=null;n=navigator.languages||[navigator.language];` +
       `for(i=0;i<n.length&&!p;i++){c=String(n[i]||"").toLowerCase().split("-")[0];if(L.indexOf(c)>=0)p=c}}` +
-      `if(p&&p!==${JSON.stringify(DEFAULT_LANG)})location.replace(${JSON.stringify(BASE)}+p+"/"+location.search+location.hash)}catch(e){}`
+      `if(p&&p!==${JSON.stringify(DEFAULT_LANG)})location.replace(${JSON.stringify(BASE)}+p+"/"+location.search+location.hash)}}catch(e){}`
     : '';
   return `(function(d){${theme}${fullscreen}${lang}})(document.documentElement)`;
 }
@@ -85,19 +88,20 @@ function jsonLd(l, t) {
       description: t('meta.description'),
       inLanguage: l.html,
       isPartOf: { '@id': `${SITE}#website` },
-      about: { '@id': `${url}#app` },
+      about: { '@id': `${SITE}#app` },
       primaryImageOfPage: `${SITE}og/og-${l.code}.jpg`,
       dateModified: lastmod,
       speakable: { '@type': 'SpeakableSpecification', cssSelector: ['#hero-title', '.lead'] },
     },
     {
+      // One app, whichever language's page describes it.
       '@type': 'WebApplication',
-      '@id': `${url}#app`,
+      '@id': `${SITE}#app`,
       name: 'Irodori TTS Web',
       alternateName: 'Irodori TTS',
-      url,
+      url: SITE,
       description: t('meta.description'),
-      inLanguage: l.html,
+      inLanguage: LANGS.map((x) => x.html),
       applicationCategory: 'MultimediaApplication',
       applicationSubCategory: 'Text-to-speech',
       operatingSystem: 'Windows, macOS, Linux, ChromeOS, Android, iOS',
@@ -129,10 +133,10 @@ function jsonLd(l, t) {
     {
       '@type': 'HowTo',
       '@id': `${url}#howto`,
-      name: t('how.title'),
+      name: t('how.name'),
       inLanguage: l.html,
       tool: { '@type': 'HowToTool', name: 'Irodori TTS Web' },
-      step: [1, 2, 3].map((i) => ({ '@type': 'HowToStep', position: i, name: t(`how.s${i}t`), text: t(`how.s${i}`), url: `${url}#how` })),
+      step: [1, 2, 3].map((i) => ({ '@type': 'HowToStep', position: i, name: t(`how.s${i}t`), text: t(`how.s${i}`), url: `${url}#how-${i}` })),
     },
   ];
   return JSON.stringify({ '@context': 'https://schema.org', '@graph': graph }).replace(/</g, '\\u003c');
@@ -253,6 +257,10 @@ function robots() {
   return agents.map((a) => `User-agent: ${a}\nAllow: /\n`).join('\n') + `\nSitemap: ${SITE}sitemap.xml\n`;
 }
 
+/**
+ * llms.txt in the form llmstxt.org gives it: a title, a summary, details without headings, then sections that list
+ * links. llms-full.txt adds every language's text after it.
+ */
 function llms(full) {
   const t = translator('en');
   const lines = [
@@ -262,12 +270,7 @@ function llms(full) {
     '',
     `Irodori TTS Web is a free, open-source web app for Japanese text-to-speech. It runs the open Irodori-TTS v5 models by Aratako (MIT License) entirely in the browser, with irodori-cpu (a C++ runtime by nyosegawa, Apache License 2.0) compiled to WebAssembly. Nothing the user types or records is uploaded.`,
     '',
-    '## Pages',
-    '',
-    ...LANGS.map((l) => `- [${l.name}](${pageUrl(l)}): ${stripTags(translator(l.code)('meta.ogDescription'))}`),
-    `- [Source code](${REPOSITORY}): Apache License 2.0`,
-    '',
-    '## Facts',
+    'Facts:',
     '',
     '- Speaks Japanese. The interface is available in Japanese, English, Simplified Chinese, Korean and Vietnamese.',
     '- Models: Irodori-TTS v5-Small-MF (MeanFlow, 4 sampling steps, recommended; 1.65 GB download) and Irodori-TTS v5-Small (40 steps with guidance, supports voice descriptions; 1.66 GB), as Q8_0 GGUF files from Hugging Face.',
@@ -276,24 +279,38 @@ function llms(full) {
     '- Style instructions in Japanese or English; delivery and event tags such as [calm, measured narration], [cheerful and animated], [pause], [soft breathy giggle]; scoped tags such as <whisper>…</whisper> and <emphasis>…</emphasis>.',
     '- Output: 48 kHz mono speech, played as it is generated and saved as WAV.',
     '- Works offline after the first visit and model download (service worker and Origin Private File System); installable as a full-screen progressive web app.',
-    '- Ethical use: do not imitate a real person\'s voice without consent or create deceptive audio.',
+    "- Ethical use: do not imitate a real person's voice without consent or create deceptive audio.",
     '',
-    '## How to use',
+    `${t('how.name')}:`,
     '',
     ...[1, 2, 3].map((i) => `${i}. ${t(`how.s${i}t`)}: ${t(`how.s${i}`)}`),
     '',
-    '## FAQ',
+    'Questions and answers:',
     '',
-    ...FAQ.flatMap((i) => [`### ${t(`faq.q${i}`)}`, '', t(`faq.a${i}`), '']),
+    ...FAQ.map((i) => `- **${t(`faq.q${i}`)}** ${t(`faq.a${i}`)}`),
+    '',
+    '## Pages',
+    '',
+    ...LANGS.map((l) => `- [${l.name}](${pageUrl(l)}): ${stripTags(translator(l.code)('meta.ogDescription'))}`),
+    '',
+    '## Source and models',
+    '',
+    `- [Irodori TTS Web](${REPOSITORY}): the source code of this app, Apache License 2.0`,
+    '- [irodori-cpu](https://github.com/nyosegawa/irodori-cpu): the C++ runtime that the app compiles to WebAssembly, Apache License 2.0',
+    '- [Irodori-TTS v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF): the recommended model, MIT License',
+    '- [Irodori-TTS v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small): the model that takes voice descriptions, MIT License',
+    '',
   ];
   if (!full) {
-    lines.push('## Optional', '', `- [llms-full.txt](${SITE}llms-full.txt): the descriptions and questions in every language of the site`, '');
+    lines.push('## Optional', '', `- [llms-full.txt](${SITE}llms-full.txt): this file with the descriptions, steps and questions in every language of the site`, '');
     return lines.join('\n');
   }
   for (const l of LANGS.filter((x) => x.code !== 'en')) {
     const tl = translator(l.code);
+    // Japanese and Chinese take a full-width colon, with no space after it.
+    const colon = l.code === 'ja' || l.code === 'zh' ? '：' : ': ';
     lines.push(`## ${l.name} (${pageUrl(l)})`, '', tl('meta.description'), '');
-    lines.push(...[1, 2, 3].map((i) => `${i}. ${tl(`how.s${i}t`)}: ${tl(`how.s${i}`)}`), '');
+    lines.push(`${tl('how.name')}${colon.trim()}`, '', ...[1, 2, 3].map((i) => `${i}. ${tl(`how.s${i}t`)}${colon}${tl(`how.s${i}`)}`), '');
     lines.push(...FAQ.flatMap((i) => [`### ${tl(`faq.q${i}`)}`, '', tl(`faq.a${i}`), '']));
   }
   return lines.join('\n');

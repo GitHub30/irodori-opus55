@@ -61,17 +61,15 @@ function serviceWorker(): Plugin {
       files.sort();
       const version = createHash('sha256');
       for (const f of files) version.update(f).update(fs.readFileSync(path.join(outDir, f)));
-      // The shell: the pages, the code, the manifests and icons. Not the runtime (cached when used), the social cards,
-      // the screenshots or the source maps.
+      // The app: the pages, the code, both builds of the runtime, the manifests and icons. Not the social cards, the
+      // screenshots or the source maps.
       const precache = files
-        .filter((f) => !/^(wasm|og|screenshots)\/|\.map$|^(404\.html|robots\.txt|sitemap\.xml|llms(-full)?\.txt|sw\.js)$/.test(f))
+        .filter((f) => !/^(og|screenshots)\/|\.map$|^(404\.html|robots\.txt|sitemap\.xml|llms(-full)?\.txt|sw\.js)$/.test(f))
         .map((f) => f.replace(/(^|\/)index\.html$/, '$1'));
-      const wasmDir = files.find((f) => f.startsWith('wasm/'))?.replace(/[^/]+$/, '') ?? 'wasm/';
       const source = fs
         .readFileSync(path.join(root, 'sw-template.js'), 'utf8')
         .replace('__VERSION__', version.digest('hex').slice(0, 16))
         .replace('__BASE__', BASE)
-        .replace('__WASM_DIR__', wasmDir)
         .replace('__PRECACHE__', JSON.stringify(precache));
       fs.writeFileSync(path.join(outDir, 'sw.js'), source);
     },

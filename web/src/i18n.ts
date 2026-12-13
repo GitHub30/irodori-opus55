@@ -129,7 +129,8 @@ export function num(n: number, digits = 0): string {
 export function bytes(n: number): string {
   if (n >= 1e9) return t('units.gb', { n: num(n / 1e9, 2) });
   if (n >= 1e6) return t('units.mb', { n: num(n / 1e6, n >= 1e8 ? 0 : 1) });
-  return t('units.kb', { n: num(Math.max(1, n / 1e3), 0) });
+  // Nothing is 0 KB; anything else at least 1 KB.
+  return t('units.kb', { n: num(n > 0 ? Math.max(1, n / 1e3) : 0, 0) });
 }
 
 export function seconds(s: number): string {

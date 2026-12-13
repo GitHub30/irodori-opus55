@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Irodori TTS">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f6f5fb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1017" media="(prefers-color-scheme: dark)">
@@ -117,7 +117,7 @@
     <section class="card" id="text-card" aria-labelledby="text-title">
       <div class="card-head">
         <h2 id="text-title"><span class="step" aria-hidden="true">2</span><span data-t="text.title"></span></h2>
-        <span class="counter" id="text-count" aria-live="polite"></span>
+        <span class="counter" id="text-count"></span>
       </div>
       <label class="label" for="text" data-t="text.label"></label>
       <textarea id="text" rows="6" spellcheck="false" data-ta="placeholder=text.placeholder"></textarea>
@@ -286,9 +286,9 @@
   <section class="info" id="how" aria-labelledby="how-title">
     <h2 id="how-title" data-t="how.title"></h2>
     <ol class="steps">
-      <li><h3 data-t="how.s1t"></h3><p data-t="how.s1"></p></li>
-      <li><h3 data-t="how.s2t"></h3><p data-t="how.s2"></p></li>
-      <li><h3 data-t="how.s3t"></h3><p data-t="how.s3"></p></li>
+      <li id="how-1"><h3 data-t="how.s1t"></h3><p data-t="how.s1"></p></li>
+      <li id="how-2"><h3 data-t="how.s2t"></h3><p data-t="how.s2"></p></li>
+      <li id="how-3"><h3 data-t="how.s3t"></h3><p data-t="how.s3"></p></li>
     </ol>
   </section>
 
@@ -319,7 +319,7 @@
   <form method="dialog" class="dialog">
     <h2 id="record-title" data-t="record.title"></h2>
     <p class="hint" data-t="record.hint"></p>
-    <p class="record-time" id="record-time" aria-live="polite">0:00</p>
+    <p class="record-time" id="record-time">0:00</p>
     <canvas id="record-level" width="300" height="48" aria-hidden="true"></canvas>
     <div class="row wrap">
       <button type="button" class="button primary" id="record-toggle"><span data-t="record.start"></span></button>
@@ -344,7 +344,7 @@
   </form>
 </dialog>
 
-<div class="toasts" id="toasts" aria-live="assertive"></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

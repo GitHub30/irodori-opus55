@@ -1,7 +1,7 @@
 // Irodori TTS Web: the page. It drives the speech worker through Engine, keeps the settings in localStorage, and
 // the voices and the generated speech in IndexedDB.
 
-import { Recorder, StreamPlayer, decodeAudio, encodeWav, type Mono } from './audio';
+import { Recorder, RecordingEnded, StreamPlayer, decodeAudio, encodeWav, type Mono } from './audio';
 import { historyStore, voicesStore, type HistoryRecord, type VoiceRecord } from './db';
 import { Engine, EngineError, canThread } from './engine';
 import {
@@ -20,11 +20,11 @@ import {
   type Part,
 } from './i18n';
 import { MODELS, modelById, type ModelEntry } from './models';
-import { isolate, registerServiceWorker, triedIsolation } from './pwa';
+import { isolate, mayIsolate, registerServiceWorker, triedIsolation } from './pwa';
 import { estimate, hasOpfs, persist, removeModel, storedModels, type StoredModel } from './storage';
-import { SAMPLES, insertTag, splitAgain, splitText, wrapTag, type Chunk } from './text';
-import { readVoiceFile, writeVoiceFile } from './voicefile';
-import type { ModelInfo, ModelSource, Precision, SynthesisResult, VoiceInput } from './worker/protocol';
+import { SAMPLES, insertTag, replaceText, splitAgain, splitText, wrapTag, type Chunk } from './text';
+import { VoiceFileError, readVoiceFile, writeVoiceFile } from './voicefile';
+import { SHORT_OF_MEMORY, type ModelInfo, type ModelSource, type Precision, type SynthesisResult, type VoiceInput } from './worker/protocol';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -150,6 +150,13 @@ const local = {
       // Storage is full or blocked: the setting lasts for this visit.
     }
   },
+  remove(key: string) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // As above.
+    }
+  },
 };
 
 function loadSettings(): Settings {
@@ -174,12 +181,18 @@ const saveSettings = () => local.set('irodori.settings', JSON.stringify(settings
 
 const engine = new Engine();
 let stored = new Map<string, StoredModel>();
-/** What is open: a catalogue model's id, or "file:" and a file's name. */
-let opened: { id: string; name: string; precision: Precision; threads: number } | null = null;
+/** What is open: a catalogue model's id, or "file:" and a file's name; and the file, when the reader opened one. */
+let opened: { id: string; name: string; precision: Precision; threads: number; file: File | null } | null = null;
+/** Whether the last attempt to load a model failed. */
+let modelFailed = false;
+/** Set when Stop had to end the worker, which takes the model with it: it is opened again. */
+let reopen = false;
 let task: 'download' | 'open' | null = null;
 let downloadJob: { abort(): void } | null = null;
 let generating = false;
 let stopping: { flag: Int32Array | null; stopped: boolean; player: StreamPlayer | null } | null = null;
+/** The last generation's player, whose speech may still be playing. */
+let lastPlayer: StreamPlayer | null = null;
 let voices: VoiceRecord[] = [];
 let history: HistoryRecord[] = [];
 let unsupported = false;
@@ -192,12 +205,26 @@ const errorOf = (e: unknown) => (e instanceof EngineError ? e : new EngineError(
 const threadsValue = (n: number) => (n === 1 ? { t: 'model.thread' } : { t: 'model.threads', v: { n } });
 const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
 
+// Statuses.
+
+/** Messages whose numbers change several times a second: read out when one starts, then shown but not read. */
+const PROGRESS = new Set(['model.downloading', 'model.verifying', 'output.step']);
+const told = new WeakMap<HTMLElement, string>();
+
+/** Sets a status, which is a live region; a message that only moves a count on is not read out again. */
+function tell(el: HTMLElement, ...parts: Part[]) {
+  const what = parts.map(([key]) => key).join(' ');
+  const again = told.get(el) === what && parts.some(([key]) => PROGRESS.has(key));
+  el.setAttribute('aria-live', again ? 'off' : 'polite');
+  told.set(el, what);
+  say(el, ...parts);
+}
+
 // Toasts.
 
-function toast(parts: Part[], action?: { key: string; run(): void }, ms = 5000) {
+function toast(parts: Part[], action?: { key: string; run(): void }, ms = 5000): HTMLElement {
   const box = document.createElement('div');
   box.className = 'toast';
-  box.setAttribute('role', 'status');
   const text = document.createElement('span');
   say(text, ...parts);
   box.append(text);
@@ -213,6 +240,7 @@ function toast(parts: Part[], action?: { key: string; run(): void }, ms = 5000) 
   }
   el.toasts.append(box);
   if (!action) setTimeout(() => box.remove(), ms);
+  return box;
 }
 
 // Theme.
@@ -275,13 +303,20 @@ function closeLangMenu(focus = false) {
 
 async function switchLang(code: Lang, push: boolean) {
   if (code !== lang) {
-    await loadLang(code);
     const info = langInfo(code);
+    try {
+      await loadLang(code);
+    } catch {
+      // This tab's version of the app is gone from the server (a newer one was published): the page itself, then.
+      location.assign(BASE + info.path + location.search + location.hash);
+      return;
+    }
     document.documentElement.lang = info.html;
     document.title = t('meta.title');
     document.querySelector<HTMLMetaElement>('meta[name="description"]')?.setAttribute('content', t('meta.description'));
     document.querySelector<HTMLLinkElement>('link[rel="manifest"]')?.setAttribute('href', `${BASE}manifest-${code}.webmanifest`);
     document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.setAttribute('href', new URL(BASE + info.path, location.origin).href);
+    document.querySelector<HTMLAnchorElement>('.brand')?.setAttribute('href', BASE + info.path);
     translate(document);
     el.langName.textContent = info.name;
     for (const a of el.langMenu.querySelectorAll<HTMLAnchorElement>('a[data-lang]')) {
@@ -295,7 +330,6 @@ async function switchLang(code: Lang, push: boolean) {
     updateCount();
     showSpeed();
   }
-  local.set('irodori.lang', code);
   if (push) pushPath(BASE + langInfo(code).path);
 }
 
@@ -318,22 +352,30 @@ function setupLangMenu() {
     if (e.key === 'Escape') closeLangMenu(true);
   });
   el.langMenu.addEventListener('keydown', (e) => {
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    e.preventDefault();
     const links = [...el.langMenu.querySelectorAll<HTMLAnchorElement>('a')];
     const at = links.indexOf(document.activeElement as HTMLAnchorElement);
-    links[(at + (e.key === 'ArrowDown' ? 1 : links.length - 1)) % links.length]?.focus();
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1 + links.length, Home: 0, End: links.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    links[to % links.length]?.focus();
   });
-  el.langMenu.addEventListener('focusout', (e) => {
-    if (!(e.relatedTarget instanceof Node) || !el.langMenu.parentElement!.contains(e.relatedTarget)) closeLangMenu();
+  // Focus leaving the button and the menu closes it, Shift+Tab from the button too.
+  const group = el.langMenu.parentElement!;
+  group.addEventListener('focusout', (e) => {
+    if (!(e.relatedTarget instanceof Node) || !group.contains(e.relatedTarget)) closeLangMenu();
   });
-  // A language link switches in place, which keeps the open model; a new tab or window gets the page itself.
+  // A language link switches in place, which keeps the open model; a new tab or window gets the page itself. Only a
+  // reader's own choice is kept for the next visit, not a page the browser's Back button returns to.
   document.addEventListener('click', (e) => {
     const a = (e.target as Element).closest<HTMLAnchorElement>('a[data-lang]');
     if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    const fromMenu = el.langMenu.contains(a);
     closeLangMenu();
-    void switchLang(a.dataset.lang as Lang, true).then(() => el.langButton.focus());
+    local.set('irodori.lang', a.dataset.lang as Lang);
+    void switchLang(a.dataset.lang as Lang, true).then(() => {
+      if (fromMenu) el.langButton.focus();
+    });
   });
   addEventListener('popstate', () => void switchLang(langOfPath(location.pathname), false));
 }
@@ -379,22 +421,22 @@ function restingStatus() {
   const entry = selected();
   if (opened && engine.info) {
     const parts: Part[] = [['model.ready', { name: opened.name, precision: opened.precision, threads: threadsValue(opened.threads) }]];
-    const differs = opened.precision !== settings.precision || opened.threads !== wantThreads() || (opened.id !== entry.id && !opened.id.startsWith('file:'));
-    if (differs) parts.push([' '], ['model.changed']);
+    if (opened.id !== entry.id && !opened.file) parts.push([' '], ['model.switch', { name: entry.name }]);
+    else if (opened.precision !== settings.precision || opened.threads !== wantThreads()) parts.push([' '], ['model.changed']);
     el.modelStatus.dataset.kind = 'ok';
-    say(el.modelStatus, ...parts);
+    tell(el.modelStatus, ...parts);
     return;
   }
   const s = stored.get(entry.file);
-  if (s?.verified) say(el.modelStatus, ['model.cached']);
-  else if (s) say(el.modelStatus, ['model.partialItem', { name: entry.name, size: { b: s.size } }]);
-  else say(el.modelStatus, ['model.idle']);
+  if (s?.verified) tell(el.modelStatus, ['model.cached']);
+  else if (s) tell(el.modelStatus, ['model.partialItem', { name: entry.name, size: { b: s.size } }]);
+  else tell(el.modelStatus, ['model.idle']);
 }
 
 function updateModel() {
   const entry = selected();
   const label = el.modelLoad.querySelector('span')!;
-  el.modelDot.dataset.state = task ? 'busy' : engine.info ? 'ready' : 'idle';
+  el.modelDot.dataset.state = task ? 'busy' : engine.info ? 'ready' : modelFailed ? 'error' : 'idle';
   el.modelLocal.disabled = task !== null || unsupported || generating;
   el.model.disabled = task !== null;
   if (task === 'download') {
@@ -432,14 +474,14 @@ async function downloadModel(entry: ModelEntry) {
     setNotice('quota', [['model.quotaLow', { need: { b: entry.size - have }, free: { b: Math.max(0, space.quota - space.usage) } }]]);
   }
   if (!(await persist())) setNotice('persist', [['model.persistDenied']]);
-  if (have > 0) say(el.modelStatus, ['model.resuming']);
+  if (have > 0) tell(el.modelStatus, ['model.resuming']);
   showProgress(el.modelProgress, have / entry.size);
   const marks: [number, number][] = [];
   const job = engine.download({ name: entry.file, url: entry.url, size: entry.size, sha256: entry.sha256 }, settings.threads, (phase, done, total) => {
     showProgress(el.modelProgress, done / total);
     const percent = { n: Math.floor((done / total) * 100) };
     if (phase === 'hash') {
-      say(el.modelStatus, ['model.verifying', { percent }]);
+      tell(el.modelStatus, ['model.verifying', { percent }]);
       return;
     }
     const now = performance.now();
@@ -447,7 +489,7 @@ async function downloadModel(entry: ModelEntry) {
     while (marks.length > 2 && now - marks[0][0] > 5000) marks.shift();
     const [t0, d0] = marks[0];
     const rate = now > t0 ? ((done - d0) / (now - t0)) * 1000 : 0;
-    say(el.modelStatus, ['model.downloading', { percent, loaded: { b: done }, total: { b: total }, rate: { b: rate } }]);
+    tell(el.modelStatus, ['model.downloading', { percent, loaded: { b: done }, total: { b: total }, rate: { b: rate } }]);
   });
   downloadJob = job;
   const guard = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -461,44 +503,69 @@ async function downloadModel(entry: ModelEntry) {
   }
 }
 
+/** Held by a tab while it opens a model. */
+const OPENING_LOCK = 'irodori.opening';
+
+/** Whether a model failed to open last time, ending its tab: its mark is left, and no tab is opening one now. */
+async function openingCrashed(): Promise<boolean> {
+  if (local.get('irodori.opening') === null) return false;
+  try {
+    const { held = [] } = (await navigator.locks?.query()) ?? {};
+    // Another tab is opening the model as this one starts.
+    if (held.some((l) => l.name === OPENING_LOCK)) return false;
+  } catch {
+    // Without the locks, the mark is taken as it is.
+  }
+  local.remove('irodori.opening');
+  return true;
+}
+
+/** Whether memory ran short: the runtime said so, or the worker crashed for it. */
+const shortOfMemory = (e: EngineError) => e.code === 'memory' || (e.code === 'crashed' && SHORT_OF_MEMORY.test(e.message));
+
 function modelError(e: EngineError) {
-  el.modelStatus.dataset.kind = 'error';
-  el.modelDot.dataset.state = 'error';
   if (e.code === 'aborted') {
     restingStatus();
     return;
   }
-  if (e.code === 'checksum') say(el.modelStatus, ['model.verifyFailed']);
-  else if (e.code === 'network' || e.code === 'storage') say(el.modelStatus, ['model.downloadError', { message: e.message }]);
-  else if (e.code === 'memory') say(el.modelStatus, ['output.memory']);
-  else say(el.modelStatus, ['model.error', { message: e.message }]);
+  modelFailed = true;
+  if (e.code === 'checksum') tell(el.modelStatus, ['model.verifyFailed']);
+  else if (e.code === 'locked') tell(el.modelStatus, ['model.inUse']);
+  else if (e.code === 'network' || e.code === 'storage') tell(el.modelStatus, ['model.downloadError', { message: e.message }]);
+  else if (shortOfMemory(e)) tell(el.modelStatus, ['output.memory']);
+  else tell(el.modelStatus, ['model.error', { message: e.message }]);
   el.modelStatus.dataset.kind = 'error';
 }
 
-function applyInfo(info: ModelInfo) {
+function applyInfo(info: ModelInfo, file: boolean) {
   el.steps.placeholder = String(info.steps);
-  if (!info.multithreaded && cores > 1 && settings.threads > 1) setNotice('thread', [['model.singleThread']]);
-  else setNotice('thread', null);
+  if (info.multithreaded || cores <= 1 || settings.threads <= 1) setNotice('thread', null);
+  // A file opened before the page took its isolation, which the service worker gives from the next load on.
+  else if (file && mayIsolate()) setNotice('thread', [['model.reloadForThreads']]);
+  else setNotice('thread', [['model.singleThread']]);
 }
 
-async function loadModel(file?: File) {
+async function loadModel(file?: File, entry = selected()) {
   if (task === 'download') {
     downloadJob?.abort();
     return;
   }
   if (task || generating || unsupported) return;
-  const entry = selected();
+  // Said before the wait for the service worker, which can take seconds on a first visit.
+  if (!file && settings.threads > 1 && mayIsolate()) tell(el.modelStatus, ['model.isolating']);
   if (!file && (await isolate(settings.threads))) {
     try {
       sessionStorage.setItem('irodori.resume', entry.id);
     } catch {
       // The reader presses the button again after the reload.
     }
-    say(el.modelStatus, ['model.isolating']);
+    tell(el.modelStatus, ['model.isolating']);
     return;
   }
   task = file || stored.get(entry.file)?.verified ? 'open' : 'download';
+  const previous = opened;
   opened = null;
+  modelFailed = false;
   el.modelStatus.dataset.kind = '';
   updateModel();
   updateGenerate();
@@ -512,20 +579,29 @@ async function loadModel(file?: File) {
     }
     task = 'open';
     updateModel();
-    say(el.modelStatus, ['model.opening']);
+    tell(el.modelStatus, ['model.opening']);
     showProgress(el.modelProgress, null);
-    const info = await engine.open(source, settings.precision, settings.threads);
-    opened = { id: file ? `file:${file.name}` : entry.id, name: file ? file.name : entry.name, precision: info.precision, threads: info.threads };
+    // Kept until the model is open: if loading it ends the tab (out of memory on a phone, say), the next visit does
+    // not load it by itself again.
+    local.set('irodori.opening', '1');
+    const opening = engine.open(source, settings.precision, settings.threads);
+    // Held while it opens, which tells a tab that starts meanwhile that the mark is this one's, not a crash's.
+    void navigator.locks?.request(OPENING_LOCK, () => opening.catch(() => undefined)).catch(() => undefined);
+    const info = await opening;
+    opened = { id: file ? `file:${file.name}` : entry.id, name: file ? file.name : entry.name, precision: info.precision, threads: info.threads, file: file ?? null };
     settings.autoload = !file;
     saveSettings();
-    applyInfo(info);
+    applyInfo(info, !!file);
     restingStatus();
-    if (file) say(el.modelStatus, ['model.localLoaded', { name: file.name }]);
-    say(el.genStatus, ['output.ready']);
+    if (file) tell(el.modelStatus, ['model.localLoaded', { name: file.name }]);
+    tell(el.genStatus, ['output.ready']);
     el.genStatus.dataset.kind = '';
   } catch (e) {
+    // A download that failed before the new model was opened leaves the last one open, and it still speaks.
+    if (engine.info && previous) opened = previous;
     modelError(errorOf(e));
   } finally {
+    local.remove('irodori.opening');
     task = null;
     el.modelProgress.hidden = true;
     updateModel();
@@ -556,7 +632,8 @@ async function renderStorage() {
       try {
         await removeModel(entry.file);
       } catch (e) {
-        toast([['error.generic', { message: errorOf(e).message }]]);
+        const inUse = e instanceof DOMException && e.name === 'NoModificationAllowedError';
+        toast([inUse ? ['model.inUse'] : ['error.generic', { message: errorOf(e).message }]]);
       }
       stored = await storedModels();
       restingStatus();
@@ -600,12 +677,9 @@ function setupText() {
       if (!el.generate.disabled) void generate();
     }
   });
+  // A sample takes the place of the text as an edit, so that undo brings the reader's own text back.
   document.querySelectorAll<HTMLButtonElement>('[data-sample]').forEach((b) =>
-    b.addEventListener('click', () => {
-      el.text.value = SAMPLES[b.dataset.sample!] ?? '';
-      el.text.dispatchEvent(new Event('input'));
-      el.text.focus();
-    }),
+    b.addEventListener('click', () => replaceText(el.text, SAMPLES[b.dataset.sample!] ?? '', 0, el.text.value.length)),
   );
   el.tags.addEventListener('click', (e) => {
     const b = (e.target as Element).closest<HTMLButtonElement>('button');
@@ -667,7 +741,7 @@ async function voiceInput(): Promise<VoiceInput | undefined> {
     await saveVoice(v);
   }
   if (v.kind === 'latent' && info && v.codec && v.codec !== info.codec_sha256) {
-    throw new EngineError('invalid_argument', t('voice.importFailed', { reason: 'codec' }));
+    throw new EngineError('voice_model', 'the voice was made with another codec than the model’s');
   }
   return { key: `voice-${v.id}`, kind: v.kind as 'latent' | 'speaker', data: v.data, length: v.length };
 }
@@ -746,8 +820,7 @@ function setupVoices() {
       const f = readVoiceFile(await file.arrayBuffer());
       const info = engine.info;
       const width = f.kind === 'latent' ? (info?.latent_dim ?? 32) : (info?.speaker_dim ?? 768);
-      if (f.width !== width) throw new Error(`its ${f.kind} has ${f.width} values a frame, and the model takes ${width}`);
-      if (info && f.codec && f.codec !== info.codec_sha256) throw new Error('it was made with another codec than the model’s');
+      if (f.width !== width || (info && f.codec && f.codec !== info.codec_sha256)) throw new EngineError('voice_model', 'the voice was made for another model');
       const name = file.name.replace(/(\.voice)?\.gguf$/i, '') || t('voiceDialog.defaultName', { n: voices.length + 1 });
       const v = await saveVoice({ name, created: Date.now(), kind: f.kind, data: f.data, length: f.length, codec: f.codec, normalized: f.normalized, lufs: f.lufs, seconds: f.seconds, rates: f.rates });
       settings.voice = String(v.id);
@@ -755,7 +828,8 @@ function setupVoices() {
       renderVoices();
       toast([['voice.imported', { name }]]);
     } catch (e) {
-      toast([['voice.importFailed', { reason: errorOf(e).message }]], undefined, 8000);
+      const reason = e instanceof VoiceFileError ? `voice.reason.${e.reason}` : errorOf(e).code === 'voice_model' ? 'voice.otherModel' : 'voice.reason.damaged';
+      toast([['voice.importFailed', { reason: { t: reason } }]], undefined, 8000);
     }
   });
   el.voiceExport.addEventListener('click', async () => {
@@ -810,6 +884,8 @@ function setupVoices() {
 function setupRecorder() {
   const recorder = new Recorder();
   let recording = false;
+  // While the microphone starts: a second press then started a second capture, and its microphone stayed on.
+  let starting = false;
   let timer = 0;
   const MAX = 30;
   const context = el.recordLevel.getContext('2d');
@@ -850,15 +926,19 @@ function setupRecorder() {
     el.recordDialog.showModal();
   });
   el.recordToggle.addEventListener('click', async () => {
+    if (starting) return;
     if (recording) {
       finish(true);
       return;
     }
+    starting = true;
     try {
       await recorder.start();
     } catch (e) {
-      say(el.recordDialog.querySelector<HTMLElement>('.hint')!, ['record.denied', { message: errorOf(e).message }]);
+      if (!(e instanceof RecordingEnded)) say(el.recordDialog.querySelector<HTMLElement>('.hint')!, ['record.denied', { message: errorOf(e).message }]);
       return;
+    } finally {
+      starting = false;
     }
     recording = true;
     say(label, ['record.stop']);
@@ -867,7 +947,11 @@ function setupRecorder() {
       draw();
     }, 100);
   });
-  el.recordDialog.addEventListener('close', () => finish(false));
+  el.recordDialog.addEventListener('close', () => {
+    // A start still waiting for the microphone ends without it.
+    if (starting) recorder.stop();
+    finish(false);
+  });
 }
 
 // Generation.
@@ -876,7 +960,9 @@ function updateGenerate() {
   const ready = engine.info !== null && task === null;
   el.generate.disabled = !ready || generating;
   el.cancel.hidden = !generating;
-  if (!ready && !generating && !el.genStatus.dataset.kind) say(el.genStatus, ['output.needModel']);
+  if (!ready && !generating && !reopen && !el.genStatus.dataset.kind) tell(el.genStatus, ['output.needModel']);
+  // A model still open after another failed to load: the prompt to load one no longer holds.
+  else if (ready && told.get(el.genStatus) === 'output.needModel') tell(el.genStatus, ['output.ready']);
 }
 
 function progressOf(i: number, n: number, within: number) {
@@ -888,19 +974,33 @@ async function generate() {
   const text = el.text.value.trim();
   if (!text) {
     el.genStatus.dataset.kind = 'error';
-    say(el.genStatus, ['output.empty']);
+    tell(el.genStatus, ['output.empty']);
     return;
   }
   const info = engine.info;
   generating = true;
+  // The button pressed goes away while it works: focus goes to Stop, and back when it is done.
+  const focused = document.activeElement === el.generate;
   const flag = canThread() ? new Int32Array(new SharedArrayBuffer(4)) : null;
-  // Made in the click, which lets it play.
-  const player = settings.stream ? new StreamPlayer(info.sample_rate) : null;
+  // Made in the click, which lets it play; where it cannot be made, the speech plays when it is done. The last one
+  // stops: the two played over each other, and each kept its audio context.
+  lastPlayer?.close();
+  let created: StreamPlayer | null = null;
+  if (settings.stream) {
+    try {
+      created = new StreamPlayer(info.sample_rate);
+    } catch {
+      created = null;
+    }
+  }
+  const player = created;
+  lastPlayer = player;
   const run = { flag, stopped: false, player };
   stopping = run;
   el.genStatus.dataset.kind = '';
   updateGenerate();
   updateModel();
+  if (focused) el.cancel.focus();
   const seed = settings.seedRandom ? random() : Math.max(0, Math.floor(Number(el.seed.value) || 0));
   el.seed.value = String(seed);
   settings.seed = seed;
@@ -913,7 +1013,7 @@ async function generate() {
   let spent = 0;
   let own: string | null = null;
   try {
-    say(el.genStatus, ['output.preparing']);
+    tell(el.genStatus, ['output.preparing']);
     showProgress(el.genProgress, 0);
     let voice = await voiceInput();
     for (let i = 0; i < chunks.length; i++) {
@@ -939,11 +1039,13 @@ async function generate() {
           },
           {
             step: (s, n) => {
-              if (s < n) say(el.genStatus, ...prefix, ['output.step', { step: s + 1, steps: n }]);
-              else say(el.genStatus, ...prefix, ['output.decoding']);
+              if (run.stopped) return;
+              if (s < n) tell(el.genStatus, ...prefix, ['output.step', { step: s + 1, steps: n }]);
+              else tell(el.genStatus, ...prefix, ['output.decoding']);
               progressOf(i, chunks.length, (s / n) * 0.6);
             },
             audio: (samples) => {
+              if (run.stopped) return;
               part.push(samples);
               decoded += samples.length;
               if (live) player.push(samples, info.sample_rate);
@@ -987,21 +1089,23 @@ async function generate() {
     const total = pieces.reduce((a, p) => a + p.length, 0) / info.sample_rate;
     const elapsed = (performance.now() - started) / 1000;
     showResult(wav, !player);
-    say(el.genStatus, ['output.done', { audio: { s: total }, time: { s: elapsed }, rtf: { n: total / Math.max(0.001, elapsed), d: 2 } }]);
+    if (player) void player.finished().then(() => player.close());
+    tell(el.genStatus, ['output.done', { audio: { s: total }, time: { s: elapsed }, rtf: { n: total / Math.max(0.001, elapsed), d: 2 } }]);
     el.genStatus.dataset.kind = 'ok';
-    el.resultStats.textContent = `${opened?.name ?? info.name} · ${info.precision} · ${info.kernels} · seed ${seed}`;
+    say(el.resultStats, [`${opened?.name ?? info.name} · ${info.precision} · ${info.kernels} · `], ['output.seed', { seed }]);
     await addHistory({ created: Date.now(), text, seconds: total, wav, model: opened?.name ?? info.name, seed });
   } catch (e) {
     const err = errorOf(e);
     player?.close();
     if (err.code === 'cancelled' || run.stopped) {
       el.genStatus.dataset.kind = '';
-      say(el.genStatus, ['output.cancelled']);
+      tell(el.genStatus, ['output.cancelled']);
     } else {
       el.genStatus.dataset.kind = 'error';
-      if (err.code === 'memory') say(el.genStatus, ['output.memory']);
-      else if (err.code === 'crashed') say(el.genStatus, ['output.crashed']);
-      else say(el.genStatus, ['output.error', { message: err.message }]);
+      if (shortOfMemory(err)) tell(el.genStatus, ['output.memory']);
+      else if (err.code === 'crashed') tell(el.genStatus, ['output.crashed']);
+      else if (err.code === 'voice_model') tell(el.genStatus, ['voice.otherModel']);
+      else tell(el.genStatus, ['output.error', { message: err.message }]);
     }
   } finally {
     if (own) void engine.forget(own).catch(() => undefined);
@@ -1010,6 +1114,15 @@ async function generate() {
     el.genProgress.hidden = true;
     updateGenerate();
     updateModel();
+    if (document.activeElement === el.cancel || (focused && document.activeElement === document.body)) el.generate.focus();
+    if (reopen && opened) {
+      const was = opened;
+      opened = null;
+      void loadModel(was.file ?? undefined, was.file ? selected() : modelById(was.id)).finally(() => {
+        reopen = false;
+        updateGenerate();
+      });
+    } else reopen = false;
   }
 }
 
@@ -1017,8 +1130,13 @@ function stopGeneration() {
   if (!stopping) return;
   stopping.stopped = true;
   if (stopping.flag) Atomics.store(stopping.flag, 0, 1);
+  else {
+    // Without shared memory nothing reaches the worker while it speaks: it is ended, and the model opened again.
+    reopen = true;
+    engine.stop(new EngineError('cancelled', 'stopped'));
+  }
   stopping.player?.close();
-  say(el.genStatus, ['output.cancelled']);
+  tell(el.genStatus, ['output.cancelled']);
 }
 
 function saveBlob(blob: Blob, name: string) {
@@ -1069,7 +1187,7 @@ function renderHistory() {
       el.download.href = resultUrl;
       el.download.download = lastWav.name;
       el.result.hidden = false;
-      el.resultStats.textContent = `${h.model} · seed ${h.seed}`;
+      say(el.resultStats, [`${h.model} · `], ['output.seed', { seed: h.seed }]);
       el.history.querySelectorAll('li[aria-current]').forEach((x) => x.removeAttribute('aria-current'));
       li.setAttribute('aria-current', 'true');
       void el.player.play().catch(() => undefined);
@@ -1253,8 +1371,9 @@ function setupModel() {
   });
   engine.onLost = (e) => {
     opened = null;
+    modelFailed = true;
     el.modelStatus.dataset.kind = 'error';
-    say(el.modelStatus, [e.code === 'memory' ? 'output.memory' : 'output.crashed']);
+    tell(el.modelStatus, [shortOfMemory(e) ? 'output.memory' : 'output.crashed']);
     updateModel();
     updateGenerate();
   };
@@ -1279,8 +1398,15 @@ async function main() {
   void renderStorage();
   void loadVoices();
   void loadHistory();
+  // One offer of a new version at a time: the later says more, as another tab has taken the version already.
+  let offer: HTMLElement | null = null;
+  const offerUpdate = (key: string, run: () => void) => {
+    offer?.remove();
+    offer = toast([[key]], { key: 'toast.updateAction', run });
+  };
   registerServiceWorker({
-    update: (apply) => toast([['toast.update']], { key: 'toast.updateAction', run: apply }),
+    update: (apply) => offerUpdate('toast.update', apply),
+    updated: () => offerUpdate('toast.updated', () => location.reload()),
     offline: () => toast([['toast.offline']]),
   });
   // After the reload that isolation took, or on a return visit, the model opens by itself.
@@ -1292,7 +1418,9 @@ async function main() {
     resume = null;
   }
   const entry = selected();
-  if (!unsupported && (resume === entry.id || (settings.autoload && stored.get(entry.file)?.verified))) {
+  const crashed = await openingCrashed();
+  if (crashed && resume !== entry.id) setNotice('crashed', [['model.lastFailed']]);
+  else if (!unsupported && (resume === entry.id || (settings.autoload && stored.get(entry.file)?.verified))) {
     const start = () => void loadModel();
     if ('requestIdleCallback' in window) requestIdleCallback(start, { timeout: 2000 });
     else setTimeout(start, 500);

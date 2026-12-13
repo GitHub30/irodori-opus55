@@ -48,7 +48,16 @@ function open(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('voices')) db.createObjectStore('voices', { keyPath: 'id', autoIncrement: true });
       if (!db.objectStoreNames.contains('history')) db.createObjectStore('history', { keyPath: 'id', autoIncrement: true });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // A later version opened in another tab waits for every connection to close; this one closes, and the next call
+      // opens it again.
+      db.onversionchange = () => {
+        db.close();
+        database = null;
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error('IndexedDB failed'));
     req.onblocked = () => reject(new Error('IndexedDB is blocked'));
   });

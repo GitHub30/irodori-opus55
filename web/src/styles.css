@@ -18,6 +18,7 @@
   --ok: #1f7a4a;
   --warn: #8a5a00;
   --ring: rgba(91, 61, 245, 0.4);
+  --focus: #5b3df5;
   --toast-bg: #17151f;
   --toast-text: #f6f5fb;
   --toast-link: #c9bfff;
@@ -47,6 +48,7 @@
   --ok: #6ee7a8;
   --warn: #f3c26b;
   --ring: rgba(157, 141, 255, 0.5);
+  --focus: #9d8dff;
   --toast-bg: #ecebf5;
   --toast-text: #17151f;
   --toast-link: #4b2ee0;
@@ -73,6 +75,7 @@
     --ok: #6ee7a8;
     --warn: #f3c26b;
     --ring: rgba(157, 141, 255, 0.5);
+  --focus: #9d8dff;
     --toast-bg: #ecebf5;
     --toast-text: #17151f;
     --toast-link: #4b2ee0;
@@ -115,14 +118,24 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
+/*
+ * A Japanese, Chinese or Korean page names its own fonts first, for its Latin letters too, as is usual there. Where the
+ * first font has no such glyphs, each character falls back on its own: Chrome on Linux took twice as long to lay out
+ * the Japanese page.
+ */
+:lang(ja) body,
+body:lang(ja) {
+  font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic UI", Meiryo, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
 :lang(zh) body,
 body:lang(zh) {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
 :lang(ko) body,
 body:lang(ko) {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", sans-serif;
+  font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   word-break: keep-all;
 }
 
@@ -158,7 +171,7 @@ button {
 }
 
 :focus-visible {
-  outline: 3px solid var(--ring);
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -231,6 +244,9 @@ button {
 }
 
 .brand-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -245,7 +261,9 @@ button {
 }
 
 .actions {
+  position: relative;
   display: flex;
+  flex: none;
   align-items: center;
   gap: 4px;
 }
@@ -288,9 +306,9 @@ button {
   display: block;
 }
 
-/* The language menu: a disclosure button and a list of links. */
+/* The language menu: a disclosure button and a list of links, which hangs from the right of the buttons' group. */
 .lang {
-  position: relative;
+  position: static;
 }
 
 .chip {
@@ -388,7 +406,7 @@ button {
 .hero {
   max-width: 52rem;
   margin: 0 auto;
-  padding: 36px 20px 20px;
+  padding: 36px max(20px, env(safe-area-inset-right)) 20px max(20px, env(safe-area-inset-left));
   text-align: center;
 }
 
@@ -450,7 +468,7 @@ button {
 
 @media (min-width: 600px) {
   .layout {
-    padding: 0 24px;
+    padding: 0 max(24px, env(safe-area-inset-right)) 0 max(24px, env(safe-area-inset-left));
     gap: 20px;
   }
 }
@@ -584,7 +602,7 @@ textarea {
 
 ::placeholder {
   color: var(--muted);
-  opacity: 0.85;
+  opacity: 1;
 }
 
 select {
@@ -642,7 +660,9 @@ input[type="checkbox"] {
 
 #voice-row .button {
   position: relative;
+  flex: none;
   min-height: 46px;
+  white-space: nowrap;
 }
 
 #voice-actions .button {
@@ -998,9 +1018,7 @@ progress::-moz-progress-bar {
 .info {
   max-width: 920px;
   margin: 56px auto 0;
-  padding: 0 20px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 720px;
+  padding: 0 max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left));
 }
 
 .info h2 {
@@ -1108,13 +1126,11 @@ progress::-moz-progress-bar {
 
 .footer {
   margin-top: 64px;
-  padding: 28px 20px calc(28px + env(safe-area-inset-bottom));
+  padding: 28px max(20px, env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.9rem;
   text-align: center;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 140px;
 }
 
 .footer p {
@@ -1208,6 +1224,11 @@ dialog::backdrop {
   animation: toast-in 0.25s ease-out;
 }
 
+.toast > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .toast button {
   flex: none;
   padding: 6px 8px;
@@ -1225,8 +1246,13 @@ dialog::backdrop {
 }
 
 /* Narrow phones: the top bar keeps the logo, the flag and the buttons. */
+@media (max-width: 560px) {
+  .brand-tag {
+    display: none;
+  }
+}
+
 @media (max-width: 480px) {
-  .brand-tag,
   .lang-name {
     display: none;
   }

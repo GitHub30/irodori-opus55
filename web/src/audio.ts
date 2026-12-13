@@ -106,6 +106,8 @@ export async function decodeAudio(file: Blob): Promise<Mono> {
     const ch = audio.getChannelData(c);
     for (let i = 0; i < out.length; i++) out[i] += ch[i] / audio.numberOfChannels;
   }
+  // As parseWav refuses them: a float file of NaN, which the browser decodes as it is, made a voice of silence.
+  for (let i = 0; i < out.length; i++) if (!Number.isFinite(out[i])) throw new Error('the recording holds values that are not numbers');
   return { samples: out, rate: audio.sampleRate };
 }
 
@@ -161,6 +163,13 @@ export class StreamPlayer {
   }
 }
 
+/** What Recorder.start() throws where stop() or another start() came before the microphone was ready. */
+export class RecordingEnded extends Error {
+  constructor() {
+    super('a later call ended this recording');
+  }
+}
+
 const CAPTURE = `class Capture extends AudioWorkletProcessor{process(inputs){const c=inputs[0]&&inputs[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor("irodori-capture",Capture)`;
 
 /** Records the microphone as mono samples at the device's rate, reporting each block's level. */
@@ -169,6 +178,8 @@ export class Recorder {
   private stream: MediaStream | null = null;
   private node: AudioWorkletNode | null = null;
   private blocks: Float32Array[] = [];
+  /** Counts start() and stop() calls, so that a start() still waiting for the microphone knows a later call came. */
+  private runs = 0;
   rate = 48000;
   onLevel: ((rms: number, seconds: number) => void) | null = null;
 
@@ -176,22 +187,37 @@ export class Recorder {
     return this.blocks.reduce((a, b) => a + b.length, 0) / this.rate;
   }
 
+  /**
+   * Starts recording, ending a recording already under way. Throws RecordingEnded where stop() or another start() came
+   * before the microphone was ready; that call's stream and context are let go.
+   */
   async start(): Promise<void> {
+    const run = ++this.runs;
+    this.release();
     this.blocks = [];
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    const superseded = () => new RecordingEnded();
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     });
+    if (run !== this.runs) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw superseded();
+    }
     const Context = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    // Kept at once, so that a stop() or start() while the worklet loads lets them go.
+    this.stream = stream;
     this.context = new Context();
-    this.rate = this.context.sampleRate;
+    const context = this.context;
+    this.rate = context.sampleRate;
     const url = URL.createObjectURL(new Blob([CAPTURE], { type: 'text/javascript' }));
     try {
-      await this.context.audioWorklet.addModule(url);
+      await context.audioWorklet.addModule(url);
     } finally {
       URL.revokeObjectURL(url);
     }
-    const source = this.context.createMediaStreamSource(this.stream);
-    this.node = new AudioWorkletNode(this.context, 'irodori-capture', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1 });
+    if (run !== this.runs) throw superseded();
+    const source = context.createMediaStreamSource(stream);
+    this.node = new AudioWorkletNode(context, 'irodori-capture', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1 });
     let total = 0;
     this.node.port.onmessage = (e: MessageEvent<Float32Array>) => {
       const block = e.data;
@@ -204,14 +230,23 @@ export class Recorder {
     source.connect(this.node);
   }
 
-  /** Stops and returns the recording. */
-  stop(): Mono {
-    this.node?.disconnect();
+  /** Lets the microphone, the worklet and the context go. */
+  private release() {
+    if (this.node) {
+      this.node.port.onmessage = null;
+      this.node.disconnect();
+    }
     this.node = null;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     void this.context?.close().catch(() => undefined);
     this.context = null;
+  }
+
+  /** Stops and returns the recording. */
+  stop(): Mono {
+    this.runs++;
+    this.release();
     const n = this.blocks.reduce((a, b) => a + b.length, 0);
     const samples = new Float32Array(n);
     let k = 0;

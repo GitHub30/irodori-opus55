@@ -133,24 +133,38 @@ export function splitAgain(chunk: Chunk, pause: number): Chunk[] {
   return balance(parts).map((p, i, all) => ({ text: lead + p, pause: i === all.length - 1 ? chunk.pause : pause }));
 }
 
-function replace(area: HTMLTextAreaElement, text: string, start: number, end: number, select: 'end' | [number, number]) {
+/**
+ * Puts `text` in place of start..end as typing would, so that undo takes it back; where the browser cannot, as
+ * setRangeText, which undo does not see.
+ */
+export function replaceText(area: HTMLTextAreaElement, text: string, start: number, end: number, select: 'end' | [number, number] = 'end') {
   area.focus();
-  area.setRangeText(text, start, end, select === 'end' ? 'end' : 'preserve');
+  area.setSelectionRange(start, end);
+  // insertText with nothing to insert would only delete; it fires its own input event.
+  let typed = false;
+  try {
+    typed = text !== '' && document.execCommand('insertText', false, text);
+  } catch {
+    typed = false;
+  }
+  if (!typed) {
+    area.setRangeText(text, start, end, 'end');
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  }
   if (select !== 'end') area.setSelectionRange(select[0], select[1]);
-  area.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 /** A delivery tag goes at the start of the line, in place of the one there; any other tag at the cursor. */
 export function insertTag(area: HTMLTextAreaElement, tag: string, delivery: boolean) {
   const { selectionStart: start, selectionEnd: end, value } = area;
   if (!delivery) {
-    replace(area, tag, start, end, 'end');
+    replaceText(area, tag, start, end, 'end');
     return;
   }
   const lineStart = value.lastIndexOf('\n', start - 1) + 1;
   const existing = /^\s*\[[^\]\n]*\]/.exec(value.slice(lineStart));
   const to = existing ? lineStart + existing[0].length : lineStart;
-  replace(area, tag, lineStart, to, [start - (to - lineStart) + tag.length, end - (to - lineStart) + tag.length].map((n) => Math.max(lineStart + tag.length, n)) as [number, number]);
+  replaceText(area, tag, lineStart, to, [start - (to - lineStart) + tag.length, end - (to - lineStart) + tag.length].map((n) => Math.max(lineStart + tag.length, n)) as [number, number]);
 }
 
 /** Wraps the selection in a scoped tag; with none, leaves the cursor between the two. */
@@ -158,7 +172,7 @@ export function wrapTag(area: HTMLTextAreaElement, name: string) {
   const { selectionStart: start, selectionEnd: end, value } = area;
   const open = `<${name}>`;
   const inner = value.slice(start, end);
-  replace(area, `${open}${inner}</${name}>`, start, end, inner ? 'end' : [start + open.length, start + open.length]);
+  replaceText(area, `${open}${inner}</${name}>`, start, end, inner ? 'end' : [start + open.length, start + open.length]);
 }
 
 /** The sample texts, in Japanese, which the model speaks. */

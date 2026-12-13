@@ -16,19 +16,30 @@ export interface VoiceFile {
 
 type Value = number | bigint | boolean | string | Value[];
 
-/** Reads a voice file; throws an Error whose message says what is wrong with it. */
+/** What is wrong with a voice file: `reason` names it for the reader (voice.reason.*), the message for a developer. */
+export class VoiceFileError extends Error {
+  constructor(
+    readonly reason: 'notGguf' | 'version' | 'damaged' | 'notVoice',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Reads a voice file; throws a VoiceFileError that says what is wrong with it. */
 export function readVoiceFile(buffer: ArrayBuffer): VoiceFile {
   const v = new DataView(buffer);
   let at = 0;
+  const damaged = (message: string) => new VoiceFileError('damaged', message);
   const need = (n: number) => {
-    if (at + n > buffer.byteLength) throw new Error('the file ends too soon');
+    if (at + n > buffer.byteLength) throw damaged('the file ends too soon');
   };
   const u32 = () => (need(4), (at += 4), v.getUint32(at - 4, true));
   const u64 = () => {
     need(8);
     at += 8;
     const n = v.getBigUint64(at - 8, true);
-    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('the file is too large');
+    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw damaged('a count of the file is too large');
     return Number(n);
   };
   const str = () => {
@@ -51,20 +62,20 @@ export function readVoiceFile(buffer: ArrayBuffer): VoiceFile {
       case 9: {
         const inner = u32();
         const n = u64();
-        if (n > 1 << 20) throw new Error('an array of the file is too long');
+        if (n > 1 << 20) throw damaged('an array of the file is too long');
         return Array.from({ length: n }, () => scalar(inner));
       }
       case 10: return (need(8), (at += 8), v.getBigUint64(at - 8, true));
       case 11: return (need(8), (at += 8), v.getBigInt64(at - 8, true));
       case 12: return (need(8), (at += 8), v.getFloat64(at - 8, true));
-      default: throw new Error(`the file has a value of unknown type ${type}`);
+      default: throw damaged(`the file has a value of unknown type ${type}`);
     }
   };
   need(4);
-  if (new TextDecoder().decode(new Uint8Array(buffer, 0, 4)) !== 'GGUF') throw new Error('it is not a GGUF file');
+  if (new TextDecoder().decode(new Uint8Array(buffer, 0, 4)) !== 'GGUF') throw new VoiceFileError('notGguf', 'it is not a GGUF file');
   at = 4;
   const version = u32();
-  if (version < 2 || version > 3) throw new Error(`GGUF version ${version} is not supported`);
+  if (version < 2 || version > 3) throw new VoiceFileError('version', `GGUF version ${version} is not supported`);
   const tensors = u64();
   const count = u64();
   const kv = new Map<string, Value>();
@@ -76,24 +87,31 @@ export function readVoiceFile(buffer: ArrayBuffer): VoiceFile {
   for (let i = 0; i < tensors; i++) {
     const name = str();
     const n = u32();
-    if (n > 4) throw new Error('a tensor of the file has too many dimensions');
+    if (n > 4) throw damaged('a tensor of the file has too many dimensions');
     const dims = Array.from({ length: n }, () => u64());
     const type = u32();
     infos.set(name, { dims, type, offset: u64() });
   }
-  const alignment = Number(kv.get('general.alignment') ?? 32) || 32;
+  // A positive power of two, as ggml takes it: -16 and 0.5 were taken, and the tensor read from another place.
+  const alignment = Number(kv.get('general.alignment') ?? 32);
+  if (!Number.isInteger(alignment) || alignment < 1 || alignment > 2 ** 30 || (alignment & (alignment - 1)) !== 0) {
+    throw damaged('its alignment is not a power of two');
+  }
   const data = Math.ceil(at / alignment) * alignment;
-  if (kv.get('general.architecture') !== 'irodori-tts-voice') throw new Error('it is not an Irodori-TTS voice file');
+  const notVoice = (message: string) => new VoiceFileError('notVoice', message);
+  if (kv.get('general.architecture') !== 'irodori-tts-voice') throw notVoice('it is not an Irodori-TTS voice file');
   const source = kv.get('irodori-tts-voice.source');
   const kind = source === 'embedding' ? 'speaker' : source === 'references' ? 'latent' : null;
-  if (!kind) throw new Error(`its source ${String(source)} is unknown`);
+  if (!kind) throw notVoice(`its source ${String(source)} is unknown`);
   const info = infos.get(kind);
-  if (!info || info.dims.length !== 2) throw new Error(`it has no ${kind} tensor`);
-  if (info.type !== 0) throw new Error(`its ${kind} tensor is not F32`);
+  if (!info || info.dims.length !== 2) throw notVoice(`it has no ${kind} tensor`);
+  if (info.type !== 0) throw notVoice(`its ${kind} tensor is not F32`);
   const [width, length] = info.dims;
   const bytes = width * length * 4;
-  if (length <= 0 || width <= 0 || data + info.offset + bytes > buffer.byteLength) throw new Error('its tensor runs past the end of the file');
+  if (length <= 0 || width <= 0 || data + info.offset + bytes > buffer.byteLength) throw damaged('its tensor runs past the end of the file');
   const out = new Float32Array(buffer.slice(data + info.offset, data + info.offset + bytes));
+  // A voice of NaN or infinities spoke silence, which was reported as speech.
+  if (!out.every(Number.isFinite)) throw damaged('its values are not all numbers');
   const numbers = (k: string) => {
     const x = kv.get(k);
     return Array.isArray(x) ? x.map(Number) : undefined;
