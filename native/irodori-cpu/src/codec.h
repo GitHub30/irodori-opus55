@@ -45,7 +45,8 @@ private:
 
     void add_conv(const std::string & name);
     const Conv & conv(const std::string & name) const;
-    Snake snake(const std::string & name) const;
+    /** The snake `name` of c channels (irodori-web: checked against them). */
+    Snake snake(const std::string & name, int64_t c) const;
 
     const Gguf & m_;
     const Kernels & k_;

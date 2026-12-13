@@ -9,9 +9,14 @@
 
 // clang-format off
 EM_JS(double, irodori_js_file_size, (int file), {
-    const files = Module["irodoriFiles"];
-    const f = files && files[file];
-    return f ? f.size : -1;
+    try {
+        const files = Module["irodoriFiles"];
+        const f = files && files[file];
+        return f ? f.size : -1;
+    } catch (e) {
+        console.error(e);
+        return -1;
+    }
 });
 
 EM_JS(int, irodori_js_file_read, (int file, double offset, void * dst, double length), {
@@ -36,18 +41,37 @@ EM_JS(int, irodori_js_can_read, (), {
     return Module["irodoriFiles"] ? 1 : 0;
 });
 
-EM_JS(void, irodori_js_step, (int step, int steps), {
-    const hook = Module["irodoriStep"];
-    if (hook) hook(step, steps);
+// A hook's exception would unwind the C++ frames without reaching their catch, so the hooks give 0, or 1 where the
+// page's hook threw (2 where it ran out of memory), for the runtime to throw its own; a failing cancel hook cancels.
+EM_JS(int, irodori_js_step, (int step, int steps), {
+    try {
+        const hook = Module["irodoriStep"];
+        if (hook) hook(step, steps);
+        return 0;
+    } catch (e) {
+        console.error(e);
+        return e instanceof RangeError ? 2 : 1;
+    }
 });
 
-EM_JS(void, irodori_js_audio, (const float * samples, int n), {
-    const hook = Module["irodoriAudio"];
-    if (hook) hook(new Float32Array(wasmMemory.buffer, samples >>> 0, n).slice());
+EM_JS(int, irodori_js_audio, (const float * samples, int n), {
+    try {
+        const hook = Module["irodoriAudio"];
+        if (hook) hook(new Float32Array(wasmMemory.buffer, samples >>> 0, n).slice());
+        return 0;
+    } catch (e) {
+        console.error(e);
+        return e instanceof RangeError ? 2 : 1;
+    }
 });
 
 EM_JS(int, irodori_js_cancelled, (), {
-    const hook = Module["irodoriCancelled"];
-    return hook && hook() ? 1 : 0;
+    try {
+        const hook = Module["irodoriCancelled"];
+        return hook && hook() ? 1 : 0;
+    } catch (e) {
+        console.error(e);
+        return 1;
+    }
 });
 // clang-format on

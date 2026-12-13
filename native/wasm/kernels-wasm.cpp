@@ -12,8 +12,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -38,6 +42,21 @@ constexpr int kRowsI = 6;       // rows of an int8 tile
 constexpr int64_t kChunk = 96;  // rows of a job, a multiple of both
 
 int64_t groups_of(int64_t out) { return (out + kCols - 1) / kCols; }
+
+/**
+ * The product of `factors`, the values a buffer holds, or std::bad_alloc where their bytes, `unit` each, do not fit in
+ * ptrdiff_t, 31 bits here: a product of a few GB, cast to the 32-bit size_t, wrapped to a small buffer that the rows
+ * then ran past.
+ */
+size_t sized(std::initializer_list<int64_t> factors, size_t unit) {
+    const uint64_t most = (uint64_t) std::numeric_limits<std::ptrdiff_t>::max() / unit;
+    uint64_t n = 1;
+    for (const int64_t f : factors) {
+        if (f < 0 || (f > 0 && n > most / (uint64_t) f)) throw std::bad_alloc();
+        n *= (uint64_t) f;
+    }
+    return (size_t) n;
+}
 int64_t pairs_of(int64_t in) { return (in + 1) / 2; }
 
 INLINE v128_t splat(float f) { return wasm_f32x4_splat(f); }
@@ -139,7 +158,7 @@ void pack(const Source & w, Format format, Packed & p) {
     p.sums.clear();
     const int64_t groups = groups_of(w.out);
     if (format == Format::F32) {
-        p.store.assign((size_t) (w.k * groups * w.in * kCols) * sizeof(float), 0);
+        p.store.assign(sized({w.k, groups, w.in, kCols, (int64_t) sizeof(float)}, 1), 0);
         float * dst = reinterpret_cast<float *>(p.store.data());
         each_row(w, [&](int64_t r) {
             const int64_t tap = r / w.out, o = r % w.out;
@@ -151,8 +170,8 @@ void pack(const Source & w, Format format, Packed & p) {
     } else if (format == Format::Q8) {
         if (w.type != DType::Q8_0 || w.in % kQ8Block != 0) throw std::logic_error("a Q8 weight is packed from Q8_0 rows of whole blocks");
         const int64_t blocks = w.in / kQ8Block;
-        p.store.assign((size_t) (w.k * groups * blocks * kQ8Block * kCols), 0);
-        p.scales.assign((size_t) (w.k * groups * blocks * kCols), 0.0f);
+        p.store.assign(sized({w.k, groups, blocks, kQ8Block, kCols}, 1), 0);
+        p.scales.assign(sized({w.k, groups, blocks, kCols}, sizeof(float)), 0.0f);
         int8_t * dst = reinterpret_cast<int8_t *>(p.store.data());
         const Q8Block * src = static_cast<const Q8Block *>(w.data);
         each_row(w, [&](int64_t r) {
@@ -166,8 +185,8 @@ void pack(const Source & w, Format format, Packed & p) {
         });
     } else if (format == Format::Int8) {
         const int64_t pairs = pairs_of(w.in);
-        p.store.assign((size_t) (w.k * groups * pairs * 2 * kCols), 0);
-        p.scales.assign((size_t) (w.k * groups * kCols), 0.0f);
+        p.store.assign(sized({w.k, groups, pairs, 2, kCols}, 1), 0);
+        p.scales.assign(sized({w.k, groups, kCols}, sizeof(float)), 0.0f);
         int8_t * dst = reinterpret_cast<int8_t *>(p.store.data());
         each_row(w, [&](int64_t r) {
             const int64_t tap = r / w.out, o = r % w.out, g = o / kCols, c = o % kCols;
@@ -247,8 +266,8 @@ Input prepare(const Packed & w, const float * x, int64_t t, const Snake * s, int
     Input input;
     if (w.format == Format::Int8) {
         const int64_t width = pairs_of(in) * 2;
-        b.q.resize((size_t) (rows * width));
-        b.s.resize((size_t) rows);
+        b.q.resize(sized({rows, width}, sizeof(int16_t)));
+        b.s.resize(sized({rows}, sizeof(float)));
         std::fill(b.q.begin(), b.q.begin() + before * width, 0);
         std::fill(b.q.begin() + (before + t) * width, b.q.end(), 0);
         std::fill(b.s.begin(), b.s.begin() + before, 0.0f);
@@ -276,7 +295,7 @@ Input prepare(const Packed & w, const float * x, int64_t t, const Snake * s, int
         input.f = x;
         return input;
     }
-    b.f.resize((size_t) (rows * in));
+    b.f.resize(sized({rows, in}, sizeof(float)));
     std::fill(b.f.begin(), b.f.begin() + before * in, 0.0f);
     std::fill(b.f.begin() + (before + t) * in, b.f.end(), 0.0f);
     float * f = b.f.data();
@@ -438,7 +457,7 @@ JOB void run_job(const Product & p, const Job & j) {
         } else {
             // Q8: the group's blocks of each term's tap, as float32.
             const int64_t blocks = w.in / kQ8Block;
-            t_slab.resize(n_terms * (size_t) (w.in * kCols));
+            t_slab.resize(sized({(int64_t) n_terms, w.in, kCols}, sizeof(float)));
             for (size_t t = 0; t < n_terms; t++) {
                 float * slab = t_slab.data() + t * (size_t) (w.in * kCols);
                 ws[t] = slab;
@@ -550,7 +569,7 @@ void residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float 
     for (int j = 0; j < n; j++) {
         const ResidualUnit & u = us[j];
         if (u.conv2->out != u.conv1->in || u.conv2->k != 1) throw std::logic_error("a residual unit's second product is a linear layer back to its channels");
-        std::unique_ptr<float[]> h(new float[(size_t) (t * u.conv1->out)]);
+        std::unique_ptr<float[]> h(new float[sized({t, u.conv1->out}, sizeof(float))]);
         convolve(x, t, &u.snake1, *u.conv1, u.bias1, u.dilation, h.get(), false);
         convolve(h.get(), t, &u.snake2, *u.conv2, u.bias2, 1, x, true);
     }
@@ -617,7 +636,7 @@ void attention(const float * q, int64_t n_q, const float * k, const float * v, i
     const int64_t width = heads * head_dim, nk = (n_kv + kCols - 1) / kCols * kCols;
     // Each head's keys transposed, [head_dim, nk], so that a tile sums a query against eight keys at once.
     std::vector<float> & kt = t_keys;
-    kt.resize((size_t) (heads * head_dim * nk));
+    kt.resize(sized({heads, head_dim, nk}, sizeof(float)));
     parallel_for(heads, [&](int64_t h) {
         float * d = kt.data() + h * head_dim * nk;
         for (int64_t e = 0; e < head_dim; e++) {
@@ -631,7 +650,7 @@ void attention(const float * q, int64_t n_q, const float * k, const float * v, i
     parallel_for(heads * blocks, [&](int64_t job) {
         const int64_t h = job / blocks, r0 = (job % blocks) * kRowsF, n = std::min<int64_t>(kRowsF, n_q - r0);
         std::vector<float> & s = t_scores;
-        s.resize((size_t) (kRowsF * nk));
+        s.resize(sized({kRowsF, nk}, sizeof(float)));
         const float * kh = keys + h * head_dim * nk;
         switch (n) {
             case 4: attend<4>(q, r0, kh, nk, v, n_kv, width, h, head_dim, scale, y, s.data()); break;

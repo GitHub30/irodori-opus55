@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace irodori {
@@ -44,14 +46,35 @@ public:
             generation_++;
         }
         wake_.notify_all();
-        t_in_parallel = true;
-        for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
-        t_in_parallel = false;
+        {
+            InParallel inside;
+            work(call, ctx, n);
+        }
         std::unique_lock<std::mutex> lock(m_);
         done_.wait(lock, [this] { return active_.load(std::memory_order_acquire) == 0; });
+        // The helpers are done with ctx, which lives in the caller's frame, so the first item's exception can leave it.
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     }
 
 private:
+    // irodori-web: a job's exception, std::bad_alloc in WebAssembly most of all, ended the program on a helper and, on
+    // the caller, left run() while the helpers still read the caller's frame. Each thread now keeps the first exception
+    // for run() to throw once every helper is done, and no new item starts after it.
+    struct InParallel {
+        InParallel() { t_in_parallel = true; }
+        ~InParallel() { t_in_parallel = false; }
+    };
+
+    void work(void (*call)(void *, int64_t), void * ctx, int64_t n) noexcept {
+        try {
+            for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
+        } catch (...) {
+            next_.store(n, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(error_m_);
+            if (!error_) error_ = std::current_exception();
+        }
+    }
+
     void loop(int id) {
         t_in_parallel = true;
         uint64_t seen = 0;
@@ -65,14 +88,15 @@ private:
             void * ctx = ctx_;
             const int64_t n = n_;
             lock.unlock();
-            for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
+            work(call, ctx, n);
             lock.lock();
             if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_.notify_one();
         }
     }
 
-    std::mutex job_, m_;
+    std::mutex job_, m_, error_m_;
     std::condition_variable wake_, done_;
+    std::exception_ptr error_;
     std::vector<std::thread> threads_;
     void (*call_)(void *, int64_t) = nullptr;
     void * ctx_ = nullptr;

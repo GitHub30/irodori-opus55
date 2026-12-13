@@ -7,9 +7,12 @@
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -31,9 +34,9 @@
 
 using namespace irodori;
 
-// The host's side (js-file.cpp).
-extern "C" void irodori_js_step(int step, int steps);
-extern "C" void irodori_js_audio(const float * samples, int n);
+// The host's side (js-file.cpp): the hooks give 0, or 1 where the page's hook threw, 2 where it ran out of memory.
+extern "C" int irodori_js_step(int step, int steps);
+extern "C" int irodori_js_audio(const float * samples, int n);
 extern "C" int irodori_js_cancelled();
 
 namespace {
@@ -71,18 +74,51 @@ const char * error(const std::string & code, const std::string & option, const s
                  ",\"message\":" + json_string(message) + "}}");
 }
 
+// The reply where even an error's could not be made: it needs no memory.
+constexpr const char * kNoMemory = "{\"ok\":false,\"error\":{\"code\":\"memory\",\"option\":null,\"message\":\"out of memory\"}}";
+
 template <typename F> const char * guarded(F && fn) {
     try {
-        return fn();
-    } catch (const Cancelled & e) {
-        return error("cancelled", "", e.what());
-    } catch (const RequestError & e) {
-        return error(e.code, e.option, e.what());
-    } catch (const std::bad_alloc &) {
-        return error("memory", "", "out of memory: close other tabs, or choose fewer threads or the int8 precision");
-    } catch (const std::exception & e) {
-        return error("internal", "", e.what());
+        try {
+            return fn();
+        } catch (const Cancelled & e) {
+            return error("cancelled", "", e.what());
+        } catch (const RequestError & e) {
+            return error(e.code, e.option, e.what());
+        } catch (const std::bad_alloc &) {
+            return error("memory", "", "out of memory: close other tabs, or choose fewer threads or the int8 precision");
+        } catch (const std::exception & e) {
+            return error("internal", "", e.what());
+        } catch (...) {
+            return error("internal", "", "the runtime failed");
+        }
+    } catch (...) {
+        // Making the error's reply ran out of memory; no C++ exception leaves for JavaScript.
+        return kNoMemory;
     }
+}
+
+/** Hands a hook's result on: an exception of the page's becomes one of the runtime's. */
+void hooked(int result, const char * what) {
+    if (result == 2) throw std::bad_alloc();
+    if (result != 0) throw std::runtime_error(what);
+}
+
+/**
+ * g_progress, cleared however the synthesis ends: a JavaScript exception, which unwinds C++ frames without reaching a
+ * catch, left it pointing at the progress of a frame that was gone.
+ */
+struct ProgressScope {
+    explicit ProgressScope(Progress * p) { g_progress = p; }
+    ~ProgressScope() { g_progress = nullptr; }
+    ProgressScope(const ProgressScope &) = delete;
+    ProgressScope & operator=(const ProgressScope &) = delete;
+};
+
+/** The frames of irodori-tts.reference.max_seconds, at which the runtime cuts a reference's latent. */
+int64_t reference_frames(const Gguf & m) {
+    return (int64_t) std::ceil(m.f64("irodori-tts.reference.max_seconds") * (double) m.u64("speech.sample_rate") /
+                               (double) m.u64("irodori-tts.codec.hop_length"));
 }
 
 std::string number(double v) {
@@ -159,27 +195,22 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_synthesize(const char * json) {
         progress.window = st.window;
         progress.step = [](int step, int steps) {
             if (irodori_js_cancelled()) throw Cancelled();
-            irodori_js_step(step, steps);
+            hooked(irodori_js_step(step, steps), "the page's step hook failed");
         };
         progress.audio = [](const float * samples, int64_t n) {
-            irodori_js_audio(samples, (int) n);
+            hooked(irodori_js_audio(samples, (int) n), "the page's audio hook failed");
             if (irodori_js_cancelled()) throw Cancelled();
         };
-        g_progress = &progress;
         Synthesizer::Result result;
-        try {
+        {
+            const ProgressScope scope(&progress);
             result = st.synth->synthesize(r, voice);
-        } catch (...) {
-            g_progress = nullptr;
-            throw;
         }
-        g_progress = nullptr;
         const int64_t dim = (int64_t) st.model->u64("irodori-tts.latent_dim");
         st.latent = std::move(result.latent);
         // As a reference, the latent holds at most the frames of max_ref_seconds, where the runtime cuts one.
-        const double most = std::ceil(st.model->f64("irodori-tts.reference.max_seconds") * (double) st.model->u64("speech.sample_rate") /
-                                      (double) st.model->u64("irodori-tts.codec.hop_length"));
-        if ((double) (st.latent.size() / dim) > most) st.latent.resize((size_t) most * dim);
+        const int64_t most = reference_frames(*st.model);
+        if ((int64_t) st.latent.size() / dim > most) st.latent.resize((size_t) (most * dim));
         return reply("{\"ok\":true,\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(result.samples.size()) +
                      ",\"frames\":" + std::to_string(result.frames) + ",\"latent\":" + std::to_string((uintptr_t) st.latent.data()) +
                      ",\"latent_frames\":" + std::to_string((int64_t) st.latent.size() / dim) + ",\"text_seconds\":" + number(result.text_seconds) +
@@ -194,7 +225,10 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_voice_from_latent(const float * latent
         State & st = state();
         const int64_t dim = (int64_t) st.model->u64("irodori-tts.latent_dim");
         if (frames <= 0) throw std::runtime_error("the latent has no frames");
-        const Voice voice = st.synth->voice_from_latent(std::vector<float>(latent, latent + frames * dim));
+        // At most the frames of max_seconds, where the runtime cuts a reference: the speaker encoder's attention grows
+        // with the square of the latent's patches, and an hour of latent took it tens of minutes, past every Stop.
+        const int64_t kept = std::min<int64_t>(frames, reference_frames(*st.model));
+        const Voice voice = st.synth->voice_from_latent(std::vector<float>(latent, latent + kept * dim));
         const int id = st.next_voice++;
         st.voices[id] = voice;
         return reply("{\"ok\":true,\"voice\":\"" + std::to_string(id) + "\",\"tokens\":" + std::to_string(voice.tokens) + "}");
@@ -208,6 +242,11 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_voice_from_speaker(const float * speak
         State & st = state();
         const int64_t dim = (int64_t) st.model->u64("irodori-tts.speaker.dim");
         if (tokens <= 0) throw std::runtime_error("the speaker condition has no tokens");
+        // No more tokens than the speaker encoder makes of max_seconds of reference.
+        const int64_t patch = std::max<int64_t>(1, (int64_t) st.model->u64("irodori-tts.speaker.patch_size"));
+        if (tokens > (reference_frames(*st.model) + patch - 1) / patch) {
+            throw RequestError("out_of_range", "the voice holds more than a reference's " + number(st.model->f64("irodori-tts.reference.max_seconds")) + " s", "voice");
+        }
         Voice voice;
         voice.speaker.assign(speaker, speaker + tokens * dim);
         voice.tokens = tokens;
@@ -229,6 +268,7 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_encode_audio(const float * samples, in
         check_open();
         State & st = state();
         const double max_seconds = st.model->f64("irodori-tts.reference.max_seconds");
+        if (rate <= 0) throw std::runtime_error("the recording has no sample rate");
         const double seconds = (double) n / rate;
         if (n <= 0) throw std::runtime_error("the recording is empty");
         if (seconds > max_seconds) {
@@ -248,21 +288,39 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_encode_audio(const float * samples, in
     });
 }
 
-EMSCRIPTEN_KEEPALIVE void irodori_sha256_begin() { state().sha = std::make_unique<Sha256>(); }
+// irodori-web: no C++ exception leaves these for JavaScript. Without a hash, short of memory, the end gives "", which
+// matches no file's.
+EMSCRIPTEN_KEEPALIVE void irodori_sha256_begin() {
+    try {
+        state().sha = std::make_unique<Sha256>();
+    } catch (...) {
+        state().sha.reset();
+    }
+}
 
 EMSCRIPTEN_KEEPALIVE void irodori_sha256_update(const uint8_t * data, int n) {
-    if (state().sha) state().sha->update(data, (size_t) n);
+    if (state().sha && n > 0) state().sha->update(data, (size_t) n);
 }
 
 EMSCRIPTEN_KEEPALIVE const char * irodori_sha256_end() {
     State & st = state();
-    if (!st.sha) return reply("");
-    const std::string hex = st.sha->hex();
-    st.sha.reset();
-    return reply(hex);
+    try {
+        if (!st.sha) return "";
+        const std::string hex = st.sha->hex();
+        st.sha.reset();
+        return reply(hex);
+    } catch (...) {
+        st.sha.reset();
+        return "";
+    }
 }
 
-EMSCRIPTEN_KEEPALIVE void * irodori_alloc(int n) { return std::malloc((size_t) std::max(1, n)); }
+// irodori-web: n is a double, as JavaScript gives it; an int took a size of 2 GiB or more as negative, and gave a
+// block of one byte. A size past what an allocation holds gives null.
+EMSCRIPTEN_KEEPALIVE void * irodori_alloc(double n) {
+    if (!(n >= 0) || n > (double) std::numeric_limits<std::ptrdiff_t>::max()) return nullptr;
+    return std::malloc(std::max<size_t>(1, (size_t) n));
+}
 
 EMSCRIPTEN_KEEPALIVE void irodori_free(void * p) { std::free(p); }
 

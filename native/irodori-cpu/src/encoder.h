@@ -38,6 +38,7 @@ private:
     void add_down(const std::string & name, int64_t stride);
     std::vector<float> run(const std::string & name, const std::vector<float> & x, int64_t t, int64_t dilation = 1) const;
     void snake(const std::string & name, std::vector<float> & x, int64_t t, int64_t c) const;
+    const float * bias(const std::string & name, int64_t c) const;
 
     const Gguf & m_;
     const Kernels & k_;

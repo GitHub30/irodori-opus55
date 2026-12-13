@@ -19,6 +19,14 @@ CodecEncoder::CodecEncoder(const Gguf & model, const Kernels & kernels) : m_(mod
     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     rates_ = m_.ints("irodori-tts.codec.encoder_rates");
+    // irodori-web: as the decoder's, positive and multiplying to the hop; a rate of 0 divided by zero.
+    if (latent_dim_ <= 0 || hop_ <= 0 || sample_rate_ <= 0) throw std::runtime_error("the codec's sizes are not positive");
+    int64_t product = 1;
+    for (int64_t r : rates_) {
+        if (r <= 0 || product > hop_ / r) throw std::runtime_error("the encoder's rates do not multiply to its hop");
+        product *= r;
+    }
+    if (product != hop_) throw std::runtime_error("the encoder's rates do not multiply to its hop");
     add_conv("codec.enc.conv_in");
     for (size_t b = 0; b < rates_.size(); b++) {
         const std::string blk = "codec.enc.blk." + std::to_string(b);
@@ -31,11 +39,12 @@ CodecEncoder::CodecEncoder(const Gguf & model, const Kernels & kernels) : m_(mod
     }
     add_conv("codec.enc.conv_out");
     const Tensor & mean = m_.tensor("codec.bottleneck.mean.weight");
+    if (mean.ne.size() != 2) throw std::runtime_error("codec.bottleneck.mean.weight is not [in, out]");  // irodori-web
     Conv & c = convs_["codec.bottleneck.mean"];
     c.in = mean.ne[0];
     c.out = mean.ne[1];
     c.k = 1;
-    c.bias = m_.tensor("codec.bottleneck.mean.bias").f32();
+    c.bias = bias("codec.bottleneck.mean.bias", c.out);
     k_.pack({mean.type, mean.data, c.in, c.out, 1}, Format::F32, c.w);
     if (c.out != latent_dim_) throw std::runtime_error("codec.bottleneck.mean does not give the latent");
 }
@@ -47,7 +56,7 @@ void CodecEncoder::add_conv(const std::string & name) {
     c.in = w.ne[0];
     c.out = w.ne[1];
     c.k = w.ne[2];
-    c.bias = m_.tensor(name + ".bias").f32();
+    c.bias = bias(name + ".bias", c.out);
     k_.pack({w.type, w.data, c.in, c.out, c.k}, Format::F32, c.w);
     if (c.w.values != w.data) m_.drop(name + ".weight");
 }
@@ -70,7 +79,7 @@ void CodecEncoder::add_down(const std::string & name, int64_t stride) {
     c.taps.insert(c.taps.end(), second.f32(), second.f32() + second.elements());
     m_.drop(name + ".first");
     m_.drop(name + ".second");
-    c.bias = m_.tensor(name + ".bias").f32();
+    c.bias = bias(name + ".bias", c.out);
     k_.pack({DType::F32, c.taps.data(), c.in, c.out, 2}, Format::F32, c.w);
 }
 
@@ -82,8 +91,17 @@ std::vector<float> CodecEncoder::run(const std::string & name, const std::vector
     return y;
 }
 
+// irodori-web: a bias and a snake are checked against the channels the kernels read of them.
+const float * CodecEncoder::bias(const std::string & name, int64_t c) const {
+    const Tensor & t = m_.tensor(name);
+    if (t.elements() != c) throw std::runtime_error(name + " does not fit its weight");
+    return t.f32();
+}
+
 void CodecEncoder::snake(const std::string & name, std::vector<float> & x, int64_t t, int64_t c) const {
-    k_.snake(x.data(), x.data(), t, c,m_.tensor(name + ".alpha").f32(), m_.tensor(name + ".inv_alpha").f32());
+    const Tensor & alpha = m_.tensor(name + ".alpha"), & inv_alpha = m_.tensor(name + ".inv_alpha");
+    if (alpha.elements() != c || inv_alpha.elements() != c || (int64_t) x.size() != t * c) throw std::runtime_error(name + " does not fit its channels");
+    k_.snake(x.data(), x.data(), t, c, alpha.f32(), inv_alpha.f32());
 }
 
 std::vector<float> CodecEncoder::encode_frames(const std::vector<float> & samples) const {
@@ -100,6 +118,7 @@ std::vector<float> CodecEncoder::encode_frames(const std::vector<float> & sample
             h = run(res + ".conv1", h, t, dilation);
             snake(res + ".snake2", h, t, c);
             h = run(res + ".conv2", h, t);
+            if (h.size() != x.size()) throw std::runtime_error(res + " does not give its block's channels");  // irodori-web
             for (size_t i = 0; i < x.size(); i++) x[i] += h[i];
         }
         snake(blk + ".snake", x, t, c);

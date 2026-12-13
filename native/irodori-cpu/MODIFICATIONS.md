@@ -2,7 +2,7 @@
 
 `src/`, `tools/sha256.*` and `LICENSE` are [nyosegawa/irodori-cpu](https://github.com/nyosegawa/irodori-cpu) at
 commit `0a6682ba966c2331b38c477e4624da4b025a5b9c` (0.1.3, Apache License 2.0), changed as below for WebAssembly. Each
-change is marked `irodori-web` where it is made; the native build behaves as before.
+change is marked `irodori-web` where it is made; a native build reads a sound model as before.
 
 - `src/kernels/avx512*.cpp` and `src/kernels/avx512.h` are left out; `native/wasm/kernels-wasm.cpp` is the WebAssembly
   SIMD128 set in their place.
@@ -18,3 +18,11 @@ change is marked `irodori-web` where it is made; the native build behaves as bef
   codec's decode in windows of the latent with its reach on each side, which gives the same samples in bounded memory.
 - `src/synthesizer.h`, `src/synthesizer.cpp`: a synthesis's result also holds the latent that its samples were decoded
   from, of which the page makes the voice for the rest of a long text, rather than encoding the speech again.
+- `src/parallel.cpp`: a job's exception is kept and thrown on the calling thread once every helper is done. It ended
+  the program on a helper thread, and on the calling thread it left the helpers reading a frame that was gone.
+- `src/gguf.cpp`: one reader for the header, which checks every count, dimension, alignment and offset against the
+  file in 64 bits, so that a damaged or crafted file is refused rather than read past its bounds (a tensor of 2^32
+  bytes wrapped to 0 in WebAssembly's 32-bit `size_t`). In WebAssembly a file over 4 GiB, and a header over 64 MiB,
+  are refused.
+- `src/codec.h`, `src/codec.cpp`, `src/encoder.h`, `src/encoder.cpp`: each layer's channels, bias and snake are checked
+  against what the kernels read of them, and the codec's sizes and rates must be positive.

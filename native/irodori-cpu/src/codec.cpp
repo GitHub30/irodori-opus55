@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -21,9 +24,12 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     rates_ = m_.ints("irodori-tts.codec.decoder_rates");
+    // irodori-web: a size of 0 divided by zero, and a negative rate passed as even.
+    if (latent_dim_ <= 0 || hop_ <= 0 || sample_rate_ <= 0) throw std::runtime_error("the codec's sizes are not positive");
     int64_t product = 1;
     for (int64_t r : rates_) {
-        if (r % 2 != 0) throw std::runtime_error("the decoder's rates must be even, as its transposed convolutions pad by half");
+        if (r <= 0 || r % 2 != 0) throw std::runtime_error("the decoder's rates must be even, as its transposed convolutions pad by half");
+        if (product > hop_ / r) throw std::runtime_error("the decoder's rates do not multiply to its hop");
         product *= r;
     }
     if (product != hop_) throw std::runtime_error("the decoder's rates do not multiply to its hop");
@@ -61,7 +67,9 @@ void Codec::add_conv(const std::string & name) {
     c.in = w.ne[0];
     c.out = w.ne[1];
     c.k = w.ne[2];
-    c.bias = m_.tensor(name + ".bias").f32();
+    const Tensor & bias = m_.tensor(name + ".bias");
+    if (bias.elements() != c.out) throw std::runtime_error(name + ".bias does not fit its weight");  // irodori-web
+    c.bias = bias.f32();
     k_.pack({w.type, w.data, c.in, c.out, c.k}, format_for(k_.precision, w.type, name + ".weight"), c.w);
     if (c.w.values != w.data) m_.drop(name + ".weight");
 }
@@ -72,8 +80,11 @@ const Codec::Conv & Codec::conv(const std::string & name) const {
     return it->second;
 }
 
-Snake Codec::snake(const std::string & name) const {
-    return {m_.tensor(name + ".alpha").f32(), m_.tensor(name + ".inv_alpha").f32()};
+Snake Codec::snake(const std::string & name, int64_t c) const {
+    const Tensor & alpha = m_.tensor(name + ".alpha"), & inv_alpha = m_.tensor(name + ".inv_alpha");
+    // irodori-web: the kernels read one of each for each of the c channels.
+    if (alpha.elements() != c || inv_alpha.elements() != c) throw std::runtime_error(name + " does not fit its channels");
+    return {alpha.f32(), inv_alpha.f32()};
 }
 
 void Codec::decode_windows(const std::vector<float> & latent, int64_t window,
@@ -95,11 +106,18 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
     const Conv & in_proj = conv("codec.dec.in_proj");
     if (in_proj.in != latent_dim_) throw std::runtime_error("codec.dec.in_proj does not read the latent");
     const Conv & conv_in = conv("codec.dec.conv_in");
+    // irodori-web: each layer is checked against the channels it reads, which the kernels take as they are given, and
+    // the buffers' size against what WebAssembly's 32-bit size_t holds.
+    if (conv_in.in != in_proj.out) throw std::runtime_error("codec.dec.conv_in does not read codec.dec.in_proj");
     int64_t most = t * std::max(in_proj.out, conv_in.out);
+    double bound = (double) most;
     for (size_t b = 0, s = 1; b < rates_.size(); b++) {
         s *= rates_[b];
-        most = std::max(most, t * (int64_t) s * conv("codec.dec.blk." + std::to_string(b) + ".up").out);
+        const int64_t out = conv("codec.dec.blk." + std::to_string(b) + ".up").out;
+        bound = std::max(bound, (double) t * (double) s * (double) out);
+        most = std::max(most, t * (int64_t) s * out);
     }
+    if (bound * sizeof(float) > (double) std::numeric_limits<std::ptrdiff_t>::max()) throw std::bad_alloc();
     // Two buffers of the largest layer's output, reused by every layer and left uninitialized, since each kernel writes
     // all of its output: a zero-filled vector for each layer took 23% of the codec's time at int8 under 1.5 CPUs.
     // They are kept between sentences and grown as needed: allocated for each, they were faulted in afresh, 5% of the
@@ -134,7 +152,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
         const Conv & up = conv(blk + ".up");
         if (up.in != c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
         count_macs((double) t * rates_[b] * 2 * c * up.out);
-        k_.snake_conv_transpose(x, t, snake(blk + ".snake"), x, up.w, up.bias, rates_[b], a);
+        k_.snake_conv_transpose(x, t, snake(blk + ".snake", c), x, up.w, up.bias, rates_[b], a);
         std::swap(x, a);
         t *= rates_[b];
         c = up.out;
@@ -142,17 +160,18 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
         for (int j = 0, dilation = 1; j < kResidualUnits; j++, dilation *= 3) {
             const std::string res = blk + ".res." + std::to_string(j);
             const Conv & conv1 = conv(res + ".conv1"), & conv2 = conv(res + ".conv2");
+            if (conv1.in != c || conv2.in != conv1.out || conv2.out != c) throw std::runtime_error(res + " does not fit its block's channels");
             count_macs((double) t * (conv1.in * conv1.out * conv1.k + conv2.in * conv2.out * conv2.k));
-            units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias, dilation, snake(res + ".snake2"), &conv2.w, conv2.bias};
+            units[j] = {snake(res + ".snake1", c), &conv1.w, conv1.bias, dilation, snake(res + ".snake2", conv1.out), &conv2.w, conv2.bias};
         }
         k_.residual_units(x, t, units, kResidualUnits, a);
         report(("codec_block" + std::to_string(b)).c_str(), x, c);
     }
 
     const Conv & out = conv("codec.dec.conv_out");
-    if (out.out != 1) throw std::runtime_error("codec.dec.conv_out does not give one channel");
+    if (out.in != c || out.out != 1) throw std::runtime_error("codec.dec.conv_out does not take the last block's channels to one");
     std::vector<float> samples((size_t) t);
-    snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
+    snake_run(snake("codec.dec.out_snake", c), out, x, x, samples.data());
     for (float & s : samples) s = std::tanh(s);
     return samples;
 }

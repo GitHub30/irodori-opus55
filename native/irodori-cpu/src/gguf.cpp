@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #if defined(__EMSCRIPTEN__)
@@ -31,7 +32,8 @@ struct ShortHeader : std::runtime_error {
 
 class Reader {
 public:
-    Reader(const uint8_t * p, size_t n, const std::string & path) : p_(p), n_(n), path_(path) {}
+    /** The first n bytes of a file of `size`, at p (irodori-web: the file's size, so that a count can be checked). */
+    Reader(const uint8_t * p, size_t n, uint64_t size, const std::string & path) : p_(p), n_(n), size_(size), path_(path) {}
 
     template <typename T> T get() {
         need(sizeof(T));
@@ -44,20 +46,26 @@ public:
     std::string string() {
         const uint64_t n = get<uint64_t>();
         need(n);
-        std::string s(reinterpret_cast<const char *>(p_ + at_), n);
-        at_ += n;
+        std::string s(reinterpret_cast<const char *>(p_ + at_), (size_t) n);
+        at_ += (size_t) n;
         return s;
     }
 
     size_t at() const { return at_; }
+    /** The bytes of the file after those read. */
+    uint64_t left() const { return size_ - at_; }
 
 private:
-    void need(size_t n) const {
-        if (at_ + n > n_) throw ShortHeader(path_ + ": the file ends inside its header");
+    // irodori-web: n was cut to size_t, 32 bits in WebAssembly, and at_ + n could wrap past the check. Bytes past the
+    // file end the header; bytes past those read only ask for more of the file.
+    void need(uint64_t n) const {
+        if (n > size_ - at_) throw std::runtime_error(path_ + ": the file ends inside its header");
+        if (n > n_ - at_) throw ShortHeader(path_ + ": the file ends inside its header");
     }
 
     const uint8_t * p_;
     size_t n_, at_ = 0;
+    uint64_t size_;
     const std::string & path_;
 };
 
@@ -83,6 +91,16 @@ double read_float(Reader & r, uint32_t t) {
     throw std::runtime_error("not a float type: " + std::to_string(t));
 }
 
+// The fewest bytes a value of type t takes in the file: a string's length, or the value itself.
+uint64_t least_bytes(uint32_t t) {
+    switch (t) {
+        case kU8: case kI8: case kBool: return 1;
+        case kU16: case kI16: return 2;
+        case kU32: case kI32: case kF32: return 4;
+        default: return 8;
+    }
+}
+
 Value read_value(Reader & r, uint32_t t) {
     if (t == kU64) return r.get<uint64_t>();
     if (is_int(t)) return read_int(r, t);
@@ -92,19 +110,26 @@ Value read_value(Reader & r, uint32_t t) {
     if (t != kArray) throw std::runtime_error("unknown value type " + std::to_string(t));
     const uint32_t item = r.get<uint32_t>();
     const uint64_t n = r.get<uint64_t>();
+    // irodori-web: the count was allocated as it stood; now it must fit in the file, and the items are kept as they
+    // are read, so that a count beyond the bytes read so far allocates no more than those.
+    if (n > r.left() / least_bytes(item)) throw std::runtime_error("an array of " + std::to_string(n) + " items runs past the end of the file");
+    const size_t reserve = (size_t) std::min<uint64_t>(n, 1 << 16);
     if (is_int(item) || item == kBool) {
-        std::vector<int64_t> v(n);
-        for (auto & x : v) x = item == kBool ? r.get<uint8_t>() : read_int(r, item);
+        std::vector<int64_t> v;
+        v.reserve(reserve);
+        for (uint64_t i = 0; i < n; i++) v.push_back(item == kBool ? r.get<uint8_t>() : read_int(r, item));
         return v;
     }
     if (item == kF32 || item == kF64) {
-        std::vector<double> v(n);
-        for (auto & x : v) x = read_float(r, item);
+        std::vector<double> v;
+        v.reserve(reserve);
+        for (uint64_t i = 0; i < n; i++) v.push_back(read_float(r, item));
         return v;
     }
     if (item == kString) {
-        std::vector<std::string> v(n);
-        for (auto & x : v) x = r.string();
+        std::vector<std::string> v;
+        v.reserve(reserve);
+        for (uint64_t i = 0; i < n; i++) v.push_back(r.string());
         return v;
     }
     throw std::runtime_error("unsupported array item type " + std::to_string(item));
@@ -120,8 +145,89 @@ size_t element_bytes(DType t) {
     return 0;
 }
 
-size_t tensor_bytes(DType t, int64_t elements) {
-    return t == DType::Q8_0 ? (size_t) (elements / kQ8Block) * sizeof(Q8Block) : (size_t) elements * element_bytes(t);
+struct Info {
+    std::string name;
+    std::vector<int64_t> ne;
+    DType type;
+    uint64_t at;  // where its data starts in the file
+    size_t bytes;
+};
+
+/**
+ * The header of a file of `size` bytes, of which the first n are at `base`: its values into `values`, and its tensors.
+ * irodori-web: both readers took the header's counts, shapes and offsets as they stood, so that a damaged or crafted
+ * file could allocate without bound, divide by zero, read ne[0] of a tensor with no dimensions, and give a tensor of
+ * 2^32 bytes, which wrapped to 0 in WebAssembly's 32-bit size_t, past the bounds check to the kernels. Each is now
+ * checked, in 64 bits, against the file.
+ */
+std::vector<Info> read_header(const uint8_t * base, size_t n, uint64_t size, const std::string & path,
+                              std::map<std::string, Value> & values) {
+    Reader r(base, n, size, path);
+    if (r.get<uint32_t>() != 0x46554747) throw std::runtime_error(path + " is not a GGUF file");
+    const uint32_t version = r.get<uint32_t>();
+    if (version != 3) throw std::runtime_error(path + ": GGUF version " + std::to_string(version) + ", not 3");
+    const uint64_t n_tensors = r.get<uint64_t>(), n_values = r.get<uint64_t>();
+    // A value takes at least 13 bytes (its key's length, its type and one byte), a tensor 32 (its name's length, one
+    // dimension, its type and its offset).
+    if (n_values > r.left() / 13 || n_tensors > r.left() / 32) {
+        throw std::runtime_error(path + " counts more values or tensors than the file can hold");
+    }
+    for (uint64_t i = 0; i < n_values; i++) {
+        std::string key = r.string();
+        const uint32_t t = r.get<uint32_t>();
+        values.emplace(std::move(key), read_value(r, t));
+    }
+    std::vector<Info> infos;
+    infos.reserve((size_t) std::min<uint64_t>(n_tensors, 1 << 12));
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        Info info;
+        info.name = r.string();
+        const uint32_t dims = r.get<uint32_t>();
+        if (dims < 1 || dims > 4) throw std::runtime_error(info.name + " has " + std::to_string(dims) + " dimensions, not 1 to 4");
+        for (uint32_t d = 0; d < dims; d++) {
+            const uint64_t extent = r.get<uint64_t>();
+            if (extent == 0 || extent > (uint64_t) std::numeric_limits<int64_t>::max()) {
+                throw std::runtime_error(info.name + " has a dimension of " + std::to_string(extent));
+            }
+            info.ne.push_back((int64_t) extent);
+        }
+        const uint32_t type = r.get<uint32_t>();
+        info.type = static_cast<DType>(type);
+        if (info.type != DType::F32 && info.type != DType::F16 && info.type != DType::Q8_0 && info.type != DType::BF16) {
+            throw std::runtime_error(info.name + ": tensor type " + std::to_string(type) + " is not supported");
+        }
+        if (info.type == DType::Q8_0 && info.ne[0] % kQ8Block != 0) throw std::runtime_error(info.name + " is Q8_0 but its rows are not whole blocks");
+        info.at = r.get<uint64_t>();
+        infos.push_back(std::move(info));
+    }
+    uint64_t alignment = 32;
+    if (const auto it = values.find("general.alignment"); it != values.end()) {
+        const auto * u = std::get_if<uint64_t>(&it->second);
+        const auto * i = std::get_if<int64_t>(&it->second);
+        alignment = u ? *u : i && *i > 0 ? (uint64_t) *i : 0;
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > (uint64_t) 1 << 31) {
+            throw std::runtime_error(path + ": general.alignment is not a power of two of 32 bits");
+        }
+    }
+    const uint64_t data = (r.at() + alignment - 1) / alignment * alignment;
+    for (Info & info : infos) {
+        if (info.at % alignment != 0) throw std::runtime_error(info.name + " is not aligned as " + path + " says");
+        // Every type takes at least a byte a value, so elements past the file's bytes already run past its end.
+        uint64_t elements = 1;
+        bool fits = true;
+        for (const int64_t extent : info.ne) {
+            fits = fits && (uint64_t) extent <= size / elements;
+            if (fits) elements *= (uint64_t) extent;
+        }
+        const uint64_t unit = info.type == DType::Q8_0 ? sizeof(Q8Block) : element_bytes(info.type);
+        const uint64_t units = info.type == DType::Q8_0 ? elements / kQ8Block : elements;
+        if (!fits || data > size || info.at > size - data || units > (size - data - info.at) / unit) {
+            throw std::runtime_error(info.name + " runs past the end of " + path);
+        }
+        info.at += data;
+        info.bytes = (size_t) (units * unit);
+    }
+    return infos;
 }
 
 }  // namespace
@@ -164,42 +270,16 @@ Gguf::Gguf(const std::string & path) : path_(path) {
         throw std::runtime_error("cannot map " + path);
     }
     const auto * base = static_cast<const uint8_t *>(map_);
-    Reader r(base, size_, path_);
-    if (r.get<uint32_t>() != 0x46554747) throw std::runtime_error(path + " is not a GGUF file");
-    const uint32_t version = r.get<uint32_t>();
-    if (version != 3) throw std::runtime_error(path + ": GGUF version " + std::to_string(version) + ", not 3");
-    const uint64_t n_tensors = r.get<uint64_t>(), n_values = r.get<uint64_t>();
-    for (uint64_t i = 0; i < n_values; i++) {
-        std::string key = r.string();
-        const uint32_t t = r.get<uint32_t>();
-        values_.emplace(std::move(key), read_value(r, t));
-    }
-    struct Info {
-        std::string name;
-        std::vector<int64_t> ne;
-        uint32_t type;
-        uint64_t offset;
-    };
-    std::vector<Info> infos(n_tensors);
-    for (Info & info : infos) {
-        info.name = r.string();
-        info.ne.resize(r.get<uint32_t>());
-        for (int64_t & d : info.ne) d = (int64_t) r.get<uint64_t>();
-        info.type = r.get<uint32_t>();
-        info.offset = r.get<uint64_t>();
-    }
-    const uint64_t alignment = has("general.alignment") ? u64("general.alignment") : 32;
-    const size_t data = (r.at() + alignment - 1) / alignment * alignment;
-    for (Info & info : infos) {
-        const auto type = static_cast<DType>(info.type);
-        if (type == DType::Q8_0 && info.ne[0] % kQ8Block != 0) throw std::runtime_error(info.name + " is Q8_0 but its rows are not whole blocks");
-        if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0 && type != DType::BF16) {
-            throw std::runtime_error(info.name + ": tensor type " + std::to_string(info.type) + " is not supported");
+    try {
+        for (Info & info : read_header(base, size_, size_, path_, values_)) {
+            Tensor t{info.name, std::move(info.ne), info.type, base + info.at, info.bytes};
+            if (!tensors_.emplace(info.name, std::move(t)).second) throw std::runtime_error(path + " has two tensors named " + info.name);
         }
-        Tensor t{info.name, info.ne, type, base + data + info.offset, 0};
-        t.bytes = tensor_bytes(type, t.elements());
-        if (data + info.offset + t.bytes > size_) throw std::runtime_error(info.name + " runs past the end of " + path);
-        tensors_.emplace(info.name, std::move(t));
+    } catch (...) {
+        // irodori-web: the destructor of an object whose constructor throws does not run, so the map was kept.
+        munmap(map_, size_);
+        map_ = nullptr;
+        throw;
     }
 }
 
@@ -242,9 +322,13 @@ Gguf::Gguf(const std::string & path) : path_(path) {
     file_ = std::stoi(path.substr(3));
     const double size = irodori_js_file_size(file_);
     if (!(size >= 0)) throw std::runtime_error("the host has no file " + path);
+    // 4 GiB, all that 32-bit WebAssembly addresses, where size_t cut the size and the tensors seemed to run past it.
+    if (size > (double) std::numeric_limits<size_t>::max()) throw std::runtime_error(path + " is larger than 4 GiB, more than a page holds");
     size_ = (size_t) size;
-    // The header holds the tokenizer's 102414 tokens and their scores, a few MB; it is read in growing windows.
-    for (size_t window = std::min<size_t>(size_, 8 << 20);; window = std::min<size_t>(size_, window * 2)) {
+    // The header holds the tokenizer's 102414 tokens and their scores, a few MB; it is read in growing windows, up to
+    // 64 MiB, so that a count no file could hold does not read all of it.
+    constexpr size_t kMaxHeader = 64 << 20;
+    for (size_t window = std::min<size_t>(size_, 8 << 20);; window = std::min({size_, window * 2, kMaxHeader})) {
         std::unique_ptr<uint8_t[]> head(new uint8_t[window]);
         read_file(file_, 0, head.get(), window, path_);
         try {
@@ -255,49 +339,16 @@ Gguf::Gguf(const std::string & path) : path_(path) {
             return;
         } catch (const ShortHeader &) {
             if (window == size_) throw;
+            if (window == kMaxHeader) throw std::runtime_error(path + "'s header runs past 64 MiB");
         }
     }
 }
 
 void Gguf::parse(const uint8_t * base, size_t n) {
-    Reader r(base, n, path_);
-    const std::string & path = path_;
-    if (r.get<uint32_t>() != 0x46554747) throw std::runtime_error(path + " is not a GGUF file");
-    const uint32_t version = r.get<uint32_t>();
-    if (version != 3) throw std::runtime_error(path + ": GGUF version " + std::to_string(version) + ", not 3");
-    const uint64_t n_tensors = r.get<uint64_t>(), n_values = r.get<uint64_t>();
-    for (uint64_t i = 0; i < n_values; i++) {
-        std::string key = r.string();
-        const uint32_t t = r.get<uint32_t>();
-        values_.emplace(std::move(key), read_value(r, t));
-    }
-    struct Info {
-        std::string name;
-        std::vector<int64_t> ne;
-        uint32_t type;
-        uint64_t offset;
-    };
-    std::vector<Info> infos(n_tensors);
-    for (Info & info : infos) {
-        info.name = r.string();
-        info.ne.resize(r.get<uint32_t>());
-        for (int64_t & d : info.ne) d = (int64_t) r.get<uint64_t>();
-        info.type = r.get<uint32_t>();
-        info.offset = r.get<uint64_t>();
-    }
-    const uint64_t alignment = has("general.alignment") ? u64("general.alignment") : 32;
-    const size_t data = (r.at() + alignment - 1) / alignment * alignment;
-    for (Info & info : infos) {
-        const auto type = static_cast<DType>(info.type);
-        if (type == DType::Q8_0 && info.ne[0] % kQ8Block != 0) throw std::runtime_error(info.name + " is Q8_0 but its rows are not whole blocks");
-        if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0 && type != DType::BF16) {
-            throw std::runtime_error(info.name + ": tensor type " + std::to_string(info.type) + " is not supported");
-        }
-        Tensor t{info.name, info.ne, type, nullptr, 0};
-        t.bytes = tensor_bytes(type, t.elements());
-        if (data + info.offset + t.bytes > size_) throw std::runtime_error(info.name + " runs past the end of " + path);
-        lazy_[info.name].offset = data + info.offset;
-        tensors_.emplace(info.name, std::move(t));
+    for (Info & info : read_header(base, n, size_, path_, values_)) {
+        Tensor t{info.name, std::move(info.ne), info.type, nullptr, info.bytes};
+        if (!tensors_.emplace(info.name, std::move(t)).second) throw std::runtime_error(path_ + " has two tensors named " + info.name);
+        lazy_[info.name].offset = info.at;
     }
 }
 

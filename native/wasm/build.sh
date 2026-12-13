@@ -42,7 +42,10 @@ build() {
   for s in "${sources[@]}"; do
     local o="$dir/$(basename "${s%.cpp}").o"
     objs+=("$o")
-    if [[ ! -f "$o" || "$s" -nt "$o" || "$0" -nt "$o" ]] || find "$src" "$here" -name '*.h' -newer "$o" | grep -q .; then
+    if [[ ! -f "$o" || "$s" -nt "$o" || "$0" -nt "$o" ]] || find "$src" "$here" "$root/native/irodori-cpu/tools" -name '*.h' -newer "$o" | grep -q .; then
+      # The old object goes first: the last jobs' statuses reach only the final wait, which ignores them, so a failed
+      # compile would otherwise link the object of the last good one.
+      rm -f "$o"
       # shellcheck disable=SC2086
       em++ -c "${cflags[@]}" $extra "$s" -o "$o" &
       while [[ $(jobs -r | wc -l) -ge "${JOBS:-4}" ]]; do wait -n; done
