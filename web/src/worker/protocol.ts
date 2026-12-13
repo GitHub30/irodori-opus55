@@ -49,6 +49,9 @@ export interface SynthesisResult {
   seed: number;
   samples: number;
   frames: number;
+  /** The latent the samples were decoded from, [latent_frames, latent_dim]: a voice can be made of it. */
+  latent: Float32Array;
+  latent_frames: number;
   text_seconds: number;
   sampling_seconds: number;
   codec_seconds: number;
@@ -65,7 +68,8 @@ export type ToWorker =
   | { type: 'abort'; id: number }
   | { type: 'open'; id: number; source: ModelSource; precision: Precision; threads: number; window: number }
   | { type: 'synthesize'; id: number; request: SynthesisRequest; cancel: Int32Array | null }
-  | { type: 'encode'; id: number; samples: Float32Array; rate: number; normalize: boolean };
+  | { type: 'encode'; id: number; samples: Float32Array; rate: number; normalize: boolean }
+  | { type: 'forget'; id: number; key: string };
 
 export type Phase = 'download' | 'hash' | 'open';
 

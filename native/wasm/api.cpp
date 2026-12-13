@@ -51,7 +51,7 @@ struct State {
     int next_voice = 1;
     int64_t window = 128;
     std::string reply;
-    std::vector<float> latent;  // irodori_encode_audio's
+    std::vector<float> latent;  // irodori_encode_audio's, or the last synthesis's
     std::unique_ptr<Sha256> sha;
 };
 
@@ -174,8 +174,15 @@ EMSCRIPTEN_KEEPALIVE const char * irodori_synthesize(const char * json) {
             throw;
         }
         g_progress = nullptr;
+        const int64_t dim = (int64_t) st.model->u64("irodori-tts.latent_dim");
+        st.latent = std::move(result.latent);
+        // As a reference, the latent holds at most the frames of max_ref_seconds, where the runtime cuts one.
+        const double most = std::ceil(st.model->f64("irodori-tts.reference.max_seconds") * (double) st.model->u64("speech.sample_rate") /
+                                      (double) st.model->u64("irodori-tts.codec.hop_length"));
+        if ((double) (st.latent.size() / dim) > most) st.latent.resize((size_t) most * dim);
         return reply("{\"ok\":true,\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(result.samples.size()) +
-                     ",\"frames\":" + std::to_string(result.frames) + ",\"text_seconds\":" + number(result.text_seconds) +
+                     ",\"frames\":" + std::to_string(result.frames) + ",\"latent\":" + std::to_string((uintptr_t) st.latent.data()) +
+                     ",\"latent_frames\":" + std::to_string((int64_t) st.latent.size() / dim) + ",\"text_seconds\":" + number(result.text_seconds) +
                      ",\"sampling_seconds\":" + number(result.sampling_seconds) + ",\"codec_seconds\":" + number(result.codec_seconds) + "}");
     });
 }

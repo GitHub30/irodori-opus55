@@ -46,6 +46,7 @@ try {
       // The app itself, without the introduction above it or a passing notice.
       await page.evaluate((theme) => {
         document.documentElement.dataset.theme = theme;
+        document.getElementById('theme-button').dataset.mode = theme;
         document.querySelector('.hero').style.display = 'none';
         document.getElementById('toasts').style.display = 'none';
         window.scrollTo(0, 0);

@@ -141,6 +141,13 @@ export class Engine {
     return this.request<SynthesisResult>({ type: 'synthesize', id, request, cancel }, this.threads || 1, handlers);
   }
 
+  /** Frees the voice the worker made for a key; there is nothing to free without a worker. */
+  forget(key: string): Promise<void> {
+    if (!this.worker) return Promise.resolve();
+    const id = this.next++;
+    return this.request<void>({ type: 'forget', id, key }, this.threads || 1);
+  }
+
   encode(samples: Float32Array, rate: number, normalize: boolean): Promise<EncodeResult> {
     const id = this.next++;
     return this.request<EncodeResult>({ type: 'encode', id, samples, rate, normalize }, this.threads || 1);

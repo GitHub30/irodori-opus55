@@ -54,6 +54,9 @@ function translator(code) {
 /** The script that runs before the first paint: the saved theme, and on the root page the reader's language. */
 function headScript(isRoot) {
   const theme = 'try{var t=localStorage.getItem("irodori.theme");if(t==="light"||t==="dark")d.dataset.theme=t}catch(e){}';
+  // Before the first paint, so that the header does not shift when the app starts.
+  const fullscreen =
+    'try{if(!document.fullscreenEnabled||matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches)d.classList.add("no-fullscreen")}catch(e){}';
   const codes = JSON.stringify(LANGS.map((l) => l.code));
   // Only the root page moves: a reader who opened a language's own address chose it.
   const lang = isRoot
@@ -61,7 +64,7 @@ function headScript(isRoot) {
       `for(i=0;i<n.length&&!p;i++){c=String(n[i]||"").toLowerCase().split("-")[0];if(L.indexOf(c)>=0)p=c}}` +
       `if(p&&p!==${JSON.stringify(DEFAULT_LANG)})location.replace(${JSON.stringify(BASE)}+p+"/"+location.search+location.hash)}catch(e){}`
     : '';
-  return `(function(d){${theme}${lang}})(document.documentElement)`;
+  return `(function(d){${theme}${fullscreen}${lang}})(document.documentElement)`;
 }
 
 function jsonLd(l, t) {

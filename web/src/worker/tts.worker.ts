@@ -3,7 +3,7 @@
 // FileReaderSync on a File the reader opened), which only a worker can do. A synthesis blocks this worker; the page
 // stops one through a shared flag, which the runtime reads at every step and window.
 
-import { MODEL_DIR, VERIFIED, type FromWorker, type ModelInfo, type ModelSource, type ToWorker, type VoiceInput } from './protocol';
+import { MODEL_DIR, VERIFIED, type FromWorker, type ModelInfo, type ModelSource, type SynthesisResult, type ToWorker, type VoiceInput } from './protocol';
 
 declare const __WASM_DIR__: string;
 
@@ -279,6 +279,14 @@ function voiceNumber(m: Irodori, voice: VoiceInput): string {
   }
 }
 
+/** Frees the voice made for a key, if there is one. */
+function forget(key: string) {
+  const known = voices.get(key);
+  if (known === undefined) return;
+  voices.delete(key);
+  runtime?._irodori_voice_remove(Number(known));
+}
+
 function synthesize(msg: Extract<ToWorker, { type: 'synthesize' }>) {
   const m = runtime;
   if (!m || !model) throw new Failure('internal', 'no model is open');
@@ -294,8 +302,10 @@ function synthesize(msg: Extract<ToWorker, { type: 'synthesize' }>) {
   if (q.instructions && model.style) body.instructions = q.instructions;
   if (q.voice_caption && model.caption && voice === 'none') body.voice_caption = q.voice_caption;
   try {
-    const { ok: _ok, ...result } = withString(m, JSON.stringify(body), (p) => reply(m, m._irodori_synthesize(p)));
-    return result;
+    const { ok: _ok, latent: at, ...result } = withString(m, JSON.stringify(body), (p) => reply(m, m._irodori_synthesize(p)));
+    const frames = Number(result.latent_frames) || 0;
+    const latent = new Float32Array(m.wasmMemory.buffer, Number(at) >>> 0, frames * model.latent_dim).slice();
+    return { ...result, latent } as unknown as SynthesisResult;
   } finally {
     m.irodoriStep = undefined;
     m.irodoriAudio = undefined;
@@ -327,8 +337,12 @@ async function handle(msg: ToWorker): Promise<void> {
     const transfer: Transferable[] = [];
     if (msg.type === 'download') value = await download(msg);
     else if (msg.type === 'open') value = await open(msg);
-    else if (msg.type === 'synthesize') value = synthesize(msg);
-    else {
+    else if (msg.type === 'forget') forget(msg.key);
+    else if (msg.type === 'synthesize') {
+      const r = synthesize(msg);
+      transfer.push(r.latent.buffer);
+      value = r;
+    } else {
       const r = encode(msg);
       transfer.push(r.latent.buffer);
       value = r;

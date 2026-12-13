@@ -24,7 +24,7 @@ import { isolate, registerServiceWorker, triedIsolation } from './pwa';
 import { estimate, hasOpfs, persist, removeModel, storedModels, type StoredModel } from './storage';
 import { SAMPLES, insertTag, splitAgain, splitText, wrapTag, type Chunk } from './text';
 import { readVoiceFile, writeVoiceFile } from './voicefile';
-import type { ModelInfo, ModelSource, Precision, VoiceInput } from './worker/protocol';
+import type { ModelInfo, ModelSource, Precision, SynthesisResult, VoiceInput } from './worker/protocol';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -789,6 +789,7 @@ function setupVoices() {
       // Gone from the list all the same.
     }
     voices = voices.filter((x) => x !== v);
+    void engine.forget(`voice-${v.id}`).catch(() => undefined);
     settings.voice = 'none';
     saveSettings();
     renderVoices();
@@ -910,10 +911,11 @@ async function generate() {
   const started = performance.now();
   let made = 0;
   let spent = 0;
+  let own: string | null = null;
   try {
     say(el.genStatus, ['output.preparing']);
     showProgress(el.genProgress, 0);
-    const voice = await voiceInput();
+    let voice = await voiceInput();
     for (let i = 0; i < chunks.length; i++) {
       if (run.stopped) throw new EngineError('cancelled', 'stopped');
       const chunk = chunks[i];
@@ -922,9 +924,10 @@ async function generate() {
       const live = player !== null && made > 0 && spent / made < 0.7;
       const part: Float32Array[] = [];
       let decoded = 0;
+      let result: SynthesisResult;
       const t0 = performance.now();
       try {
-        await engine.synthesize(
+        result = await engine.synthesize(
           {
             text: chunk.text,
             seed: (seed + i) % 2 ** 32,
@@ -964,6 +967,12 @@ async function generate() {
         throw err;
       }
       if (run.stopped) throw new EngineError('cancelled', 'stopped');
+      // Without a reference the model picks a voice for each chunk: the latent of the first chunk with a second of
+      // speech becomes the reference for the rest, so that one voice reads the whole text.
+      if (!voice && i < chunks.length - 1 && decoded >= info.sample_rate && result.latent_frames > 0) {
+        own = `own-${started}`;
+        voice = { key: own, kind: 'latent', data: result.latent, length: result.latent_frames };
+      }
       spent += (performance.now() - t0) / 1000;
       made += decoded / info.sample_rate;
       pieces.push(...part);
@@ -995,6 +1004,7 @@ async function generate() {
       else say(el.genStatus, ['output.error', { message: err.message }]);
     }
   } finally {
+    if (own) void engine.forget(own).catch(() => undefined);
     generating = false;
     stopping = null;
     el.genProgress.hidden = true;

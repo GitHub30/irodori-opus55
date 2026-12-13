@@ -177,8 +177,10 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Codec);
     // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
-    const int decoded = std::min(length.frames, (int) ((samples + codec_.hop() - 1) / codec_.hop()) + codec_.reach());
+    const int kept = std::min(length.frames, (int) ((samples + codec_.hop() - 1) / codec_.hop()));
+    const int decoded = std::min(length.frames, kept + codec_.reach());
     x.resize((size_t) decoded * latent_dim_);
+    out.latent.assign(x.begin(), x.begin() + (std::ptrdiff_t) kept * latent_dim_);  // irodori-web
     if (Progress * progress = g_progress; progress && (progress->window > 0 || progress->audio)) {
         // irodori-web: decoded a window at a time, each window's samples handed on as it is done.
         out.samples.reserve((size_t) samples);

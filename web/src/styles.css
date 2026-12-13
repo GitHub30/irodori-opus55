@@ -273,6 +273,10 @@ button {
   cursor: not-allowed;
 }
 
+.no-fullscreen #fullscreen-button {
+  display: none;
+}
+
 #theme-button svg {
   display: none;
 }

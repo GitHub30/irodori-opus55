@@ -64,6 +64,9 @@ public:
 
     struct Result {
         std::vector<float> samples;
+        // irodori-web: the latent the samples were decoded from, [frames covering the samples, latent_dim], which a
+        // voice can be made of: the speech's own voice, without encoding it again.
+        std::vector<float> latent;
         int frames = 0;
         int64_t tokens = 0;
         double text_seconds = 0, sampling_seconds = 0, codec_seconds = 0;  // text_seconds through the DiT's prepare
