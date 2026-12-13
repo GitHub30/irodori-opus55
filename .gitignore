@@ -1,6 +1,18 @@
 node_modules/
 dist/
-native/wasm/obj/
-web/public/wasm/
 *.log
 .DS_Store
+# Build outputs: the WebAssembly runtime (native/wasm/build.sh) and the pages web/scripts/pages.mjs writes.
+native/wasm/obj/
+web/wasm/
+web/index.html
+web/ja/
+web/zh/
+web/ko/
+web/vi/
+web/public/404.html
+web/public/manifest-*.webmanifest
+web/public/robots.txt
+web/public/sitemap.xml
+web/public/llms.txt
+web/public/llms-full.txt

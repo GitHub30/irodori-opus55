@@ -1,0 +1,21 @@
+{
+  "name": "irodori-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Irodori-TTS in the browser: Japanese text to speech on WebAssembly, from irodori-cpu.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "pages": "node scripts/pages.mjs",
+    "dev": "node scripts/pages.mjs && vite",
+    "build": "node scripts/pages.mjs && npm run typecheck && vite build && node scripts/check.mjs",
+    "check": "node scripts/check.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
+    "images": "node scripts/images.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  }
+}

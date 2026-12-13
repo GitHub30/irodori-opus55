@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Builds irodori-cpu for the browser: irodori-mt (WebAssembly threads, for a cross-origin isolated page) and irodori-st
-# (one thread), each a JavaScript module and its .wasm, into web/public/wasm/. Needs Emscripten's emcc on PATH.
+# (one thread), each a JavaScript module and its .wasm, into web/wasm/, where the web build takes them. Needs
+# Emscripten's em++ on PATH.
 #
 # usage: native/wasm/build.sh [out-dir]
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-out="${1:-$root/web/public/wasm}"
+out="${1:-$root/web/wasm}"
 src="$root/native/irodori-cpu/src"
 mkdir -p "$out"
 
