@@ -635,6 +635,20 @@ input[type="checkbox"] {
   flex-wrap: wrap;
 }
 
+/* The saved voice, with what can be done to it beside it; under them, the ways to add one. */
+#voice-row {
+  margin-top: 0;
+}
+
+#voice-row .button {
+  position: relative;
+  min-height: 46px;
+}
+
+#voice-actions .button {
+  flex: 1 1 auto;
+}
+
 .grow {
   flex: 1 1 auto;
   min-width: 0;
@@ -1220,6 +1234,21 @@ dialog::backdrop {
   .chip {
     padding: 0 8px 0 10px;
     gap: 6px;
+  }
+
+  /* Export and Delete as icons beside the voice, their names still read out. */
+  #voice-row .button {
+    width: 46px;
+    padding: 0;
+  }
+
+  #voice-row .button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 

@@ -105,7 +105,7 @@
   "model.threads": "{n} luồng",
   "model.thread": "1 luồng",
   "model.cached": "Đã lưu trong trình duyệt này. Chỉ mất vài giây để nạp.",
-  "model.quotaLow": "Trình duyệt này có thể không đủ chỗ cho mô hình (cần {need}, còn trống {free}). Hãy giải phóng dung lượng hoặc mở tệp từ thiết bị.",
+  "model.quotaLow": "Trình duyệt này có thể không đủ chỗ cho mô hình (cần {need}, còn trống {free}). Hãy giải phóng dung lượng, dùng cửa sổ thường thay vì cửa sổ riêng tư, hoặc mở tệp từ thiết bị.",
   "model.memoryLow": "Thiết bị này báo có {memory} bộ nhớ; mô hình cần khoảng 1,3 GB nên có thể không nạp được.",
   "model.singleThread": "Trình duyệt này không hỗ trợ đa luồng, nên mô hình chạy trên một luồng và chậm hơn nhiều lần.",
   "model.isolating": "Đang bật đa luồng: trang sẽ tải lại một lần…",

@@ -160,9 +160,17 @@
         <h2 id="voice-title"><span class="step" aria-hidden="true">3</span><span data-t="voice.title"></span></h2>
       </div>
       <label class="label" for="voice" data-t="voice.label"></label>
-      <select id="voice">
-        <option value="none" data-t="voice.none"></option>
-      </select>
+      <div class="row" id="voice-row">
+        <select id="voice" class="grow">
+          <option value="none" data-t="voice.none"></option>
+        </select>
+        <button type="button" class="button" id="voice-export" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></svg><span data-t="voice.export"></span>
+        </button>
+        <button type="button" class="button danger" id="voice-delete" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span data-t="voice.delete"></span>
+        </button>
+      </div>
       <div class="row wrap" id="voice-actions">
         <button type="button" class="button" id="voice-upload">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg><span data-t="voice.upload"></span>
@@ -172,12 +180,6 @@
         </button>
         <button type="button" class="button" id="voice-import">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 12v6M9 15l3 3 3-3"/></svg><span data-t="voice.import"></span>
-        </button>
-        <button type="button" class="button" id="voice-export" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></svg><span data-t="voice.export"></span>
-        </button>
-        <button type="button" class="button danger" id="voice-delete" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span data-t="voice.delete"></span>
         </button>
       </div>
       <p class="hint" data-t="voice.consent"></p>
